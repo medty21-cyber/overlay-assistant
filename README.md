@@ -74,7 +74,7 @@ Do this once, in order:
 7. In this folder's `.env`, set `SUPABASE_URL` and `SUPABASE_ANON_KEY`. You can clear `OPENAI_API_KEY` in copies you give to friends.
 8. In the OpenAI billing dashboard, set a monthly spending cap. Every signed-in capture is charged to your OpenAI account. Anyone who can sign up can spend that credit. Turn off new signups in Supabase when you want to stop new accounts.
 
-Restart the app. **Create account** asks for an email and a password. Open the confirmation email and click the link, then **Sign in** with that same email and password. The browser page after the link may not load; the click still confirms the account. The email is the name shown in the app. **Sign Out** is in the tray menu.
+Restart the app. **Create account** asks for an email and a password. Open the confirmation email and click the link, then **Sign in** with that same email and password. The browser page after the link may not load; the click still confirms the account. After sign-in, they pick a username that is saved only on that computer and shown in the app. **Sign Out** is in the tray menu.
 
 Give friends the project (or the shortcut only works on your PC) with a `.env` that has the URL and anon key, and without your OpenAI key. They install the requirements and create an account with their own email.
 

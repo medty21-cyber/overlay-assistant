@@ -62,9 +62,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-ROOT = Path(__file__).resolve().parent
+# A packaged .exe keeps sign-in next to the program. Source runs stay next to main.py.
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
 SESSION_PATH = ROOT / ".auth-session.json"
+LOCAL_NAMES_PATH = ROOT / ".local-names.json"
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 MODEL_FAST = "gpt-4o-mini"
@@ -182,6 +187,23 @@ class CaptureError(Exception):
 
 def reload_env() -> None:
     load_dotenv(ENV_PATH, override=True)
+    # The public Supabase URL and anon key are packed into the .exe.
+    # The OpenAI key is never included.
+    if not getattr(sys, "frozen", False):
+        return
+    config_path = Path(getattr(sys, "_MEIPASS")) / "public_config.json"
+    if not config_path.is_file():
+        return
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    for key in ("SUPABASE_URL", "SUPABASE_ANON_KEY"):
+        value = str(data.get(key, "")).strip()
+        if value and not os.getenv(key, "").strip():
+            os.environ[key] = value
 
 
 class AuthError(Exception):
@@ -256,6 +278,38 @@ def normalize_email(raw: str) -> str:
 def username_from_session(session) -> str:
     user = getattr(session, "user", None)
     return (getattr(user, "email", "") or "").strip()
+
+
+def _read_local_names() -> dict[str, str]:
+    if not LOCAL_NAMES_PATH.is_file():
+        return {}
+    try:
+        loaded = json.loads(LOCAL_NAMES_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {str(key): str(value) for key, value in loaded.items()}
+
+
+def local_display_name(email: str) -> str | None:
+    name = _read_local_names().get(email.strip().lower(), "").strip()
+    return name or None
+
+
+def save_local_display_name(email: str, name: str) -> None:
+    names = _read_local_names()
+    names[email.strip().lower()] = name.strip()
+    LOCAL_NAMES_PATH.write_text(json.dumps(names), encoding="utf-8")
+
+
+def normalize_display_name(raw: str) -> str:
+    name = " ".join(raw.split())
+    if not name or len(name) > 24:
+        raise AuthError("Use a username of 1–24 characters.")
+    if any(ord(ch) < 32 for ch in name):
+        raise AuthError("Use a username of 1–24 characters.")
+    return name
 
 
 def restore_username() -> str | None:
@@ -1192,7 +1246,18 @@ class ClickTyper(QObject):
 
 
 class LoginDialog(QDialog):
-    """Email and password. The email is the account name shown in the app."""
+    """Email and password. The name in the corner is chosen locally after sign-in."""
+
+    STYLE = (
+        "QDialog { background: #1E1E1E; }"
+        "QLabel { color: #F2F2F2; }"
+        "QLineEdit { background: #2A2A2A; color: #F2F2F2; border: 1px solid #333333;"
+        " border-radius: 8px; padding: 8px; }"
+        "QPushButton { background: #2A2A2A; color: #F2F2F2; border: 1px solid #3A3A3A;"
+        " border-radius: 8px; padding: 8px 12px; }"
+        "QPushButton:hover { background: #353535; }"
+        "QPushButton#primary { background: #3D5A80; border: none; }"
+    )
 
     def __init__(self):
         super().__init__()
@@ -1200,16 +1265,7 @@ class LoginDialog(QDialog):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setModal(True)
         self.setFixedWidth(360)
-        self.setStyleSheet(
-            "QDialog { background: #1E1E1E; }"
-            "QLabel { color: #F2F2F2; }"
-            "QLineEdit { background: #2A2A2A; color: #F2F2F2; border: 1px solid #333333;"
-            " border-radius: 8px; padding: 8px; }"
-            "QPushButton { background: #2A2A2A; color: #F2F2F2; border: 1px solid #3A3A3A;"
-            " border-radius: 8px; padding: 8px 12px; }"
-            "QPushButton:hover { background: #353535; }"
-            "QPushButton#primary { background: #3D5A80; border: none; }"
-        )
+        self.setStyleSheet(self.STYLE)
         self.email = QLineEdit()
         self.email.setPlaceholderText("Email")
         self.password = QLineEdit()
@@ -1320,6 +1376,54 @@ class LoginDialog(QDialog):
         self.accept()
 
 
+class UsernameDialog(QDialog):
+    """A display name stored only on this computer, never sent to Supabase."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Overlay Assistant")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setModal(True)
+        self.setFixedWidth(360)
+        self.setStyleSheet(LoginDialog.STYLE)
+        self.username = QLineEdit()
+        self.username.setPlaceholderText("Username")
+        self.username.returnPressed.connect(self._save)
+        self.notice = QLabel("")
+        self.notice.setWordWrap(True)
+        save_btn = QPushButton("Continue")
+        save_btn.setObjectName("primary")
+        save_btn.clicked.connect(self._save)
+        hint = QLabel("This name stays on this computer. It is only shown to you.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9A9A9A;")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("Choose a username"))
+        layout.addWidget(hint)
+        layout.addWidget(self.username)
+        layout.addWidget(self.notice)
+        layout.addWidget(save_btn)
+        self._email = ""
+
+    @staticmethod
+    def prompt(email: str) -> bool:
+        dialog = UsernameDialog()
+        dialog._email = email
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def _save(self) -> None:
+        try:
+            name = normalize_display_name(self.username.text())
+        except AuthError as exc:
+            self.notice.setStyleSheet("color: #FFB4B4;")
+            self.notice.setText(str(exc))
+            return
+        save_local_display_name(self._email, name)
+        self.accept()
+
+
 class Assistant(QObject):
     def __init__(self, app: QApplication):
         super().__init__(app)
@@ -1334,7 +1438,8 @@ class Assistant(QObject):
 
         self.overlay = OverlayWindow()
         if supabase_enabled():
-            self.overlay.set_account_name(restore_username() or "")
+            email = restore_username() or ""
+            self.overlay.set_account_name(local_display_name(email) or "")
         self.overlay.follow_up.connect(self._follow_up)
         self.overlay.type_requested.connect(self._start_typing)
         self.overlay.dismissed.connect(self._on_overlay_dismissed)
@@ -1640,8 +1745,11 @@ def main() -> int:
     wakeup.timeout.connect(lambda: None)
     wakeup.start(400)
 
-    if supabase_enabled() and restore_username() is None:
-        if not LoginDialog.prompt():
+    if supabase_enabled():
+        if restore_username() is None and not LoginDialog.prompt():
+            return 0
+        email = restore_username()
+        if email and local_display_name(email) is None and not UsernameDialog.prompt(email):
             return 0
     Assistant(app)
     print("Overlay Assistant is running in the system tray. Right-click that icon and choose Quit to stop.", flush=True)
