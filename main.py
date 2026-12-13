@@ -1,0 +1,1652 @@
+#!/usr/bin/env python3
+"""Windows tray assistant: capture the screen, ask OpenAI, show or type the answer.
+
+Screenshots stay in memory. The overlay hides before a capture so it is not part
+of the image. Global mouse and keyboard hooks report back to Qt through signals.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import io
+import json
+import os
+import random
+import re
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+# Must be set before Qt loads its platform plugin.
+os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+
+import httpx
+import mss
+from dotenv import load_dotenv
+from openai import OpenAI
+from PIL import Image
+from pynput import keyboard, mouse
+from supabase import Client, create_client
+from supabase.lib.client_options import SyncClientOptions
+from PyQt6.QtCore import QObject, QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShortcut,
+    QTextCursor,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QDialog,
+    QLineEdit,
+    QMenu,
+    QPushButton,
+    QSizePolicy,
+    QSystemTrayIcon,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+ROOT = Path(__file__).resolve().parent
+ENV_PATH = ROOT / ".env"
+SESSION_PATH = ROOT / ".auth-session.json"
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+MODEL_FAST = "gpt-4o-mini"
+MODEL_SMART = "gpt-4o"
+
+# Panel fill uses alpha 235 (~92%). setWindowOpacity cannot be combined with
+# per-pixel rounded corners on Windows; it punches out the alpha channel.
+
+SYSTEM_PROMPT = """You are a precise, concise study and document assistant. Carefully examine the provided image and extract any question, problem, text, instructions, or content that needs a response.
+
+Provide a clear, accurate, and direct answer or explanation based solely on what is shown. Structure your response in natural paragraphs or short plain sentences.
+
+Critical formatting rules (must follow exactly):
+- Output ONLY plain text.
+- Never use markdown, asterisks (*), bold, italics, underscores, hashtags (#), bullet points, numbered lists, code blocks, quotes, or any other special formatting.
+- Do not add titles, headings, or labels unless they are essential to the answer.
+- The response must be ready for immediate automatic typing or pasting into Google Docs or similar documents without any cleanup.
+
+If the image contains multiple distinct parts, address them in order using clear plain-text paragraphs. Be helpful and accurate while staying concise."""
+
+OVERLAY_QSS = """
+#overlayRoot { background: transparent; }
+#panel {
+    background-color: rgba(30, 30, 30, 235);
+    border: 1px solid #333333;
+    border-radius: 16px;
+}
+#dragHeader { background: transparent; border: none; }
+#modelPill {
+    background: #2A2A2A;
+    border: 1px solid #333333;
+    border-radius: 13px;
+}
+QPushButton#modelBtn {
+    background: transparent;
+    color: #C8C8C8;
+    border: none;
+    border-radius: 10px;
+    padding: 4px 12px;
+}
+QPushButton#modelBtn:checked {
+    background: #3A3A3A;
+    color: #FFFFFF;
+}
+QPushButton#modelBtn:hover { color: #FFFFFF; }
+QPushButton#iconBtn {
+    background: transparent;
+    color: #D0D0D0;
+    border: none;
+    border-radius: 8px;
+    font-size: 16px;
+}
+QPushButton#iconBtn:hover { background: #333333; color: #FFFFFF; }
+QTextEdit {
+    background: transparent;
+    color: #F2F2F2;
+    border: none;
+    selection-background-color: #3D5A80;
+    selection-color: #FFFFFF;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 4px 0;
+}
+QScrollBar::handle:vertical {
+    background: #4A4A4A;
+    border-radius: 4px;
+    min-height: 24px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QPushButton#actionBtn {
+    background: #2A2A2A;
+    color: #F2F2F2;
+    border: 1px solid #3A3A3A;
+    border-radius: 10px;
+    padding: 6px 14px;
+}
+QPushButton#actionBtn:hover { background: #353535; }
+QPushButton#actionBtn:disabled { color: #6E6E6E; background: #242424; }
+QLineEdit {
+    background: #2A2A2A;
+    color: #F2F2F2;
+    border: 1px solid #333333;
+    border-radius: 10px;
+    padding: 8px 10px;
+    selection-background-color: #3D5A80;
+}
+QLineEdit::placeholder { color: #8E8E8E; }
+"""
+
+PILL_QSS = """
+#pillRoot { background: transparent; }
+#pill {
+    background-color: rgba(30, 30, 30, 235);
+    border: 1px solid #333333;
+    border-radius: 16px;
+}
+#pill QLabel {
+    color: #F2F2F2;
+    background: transparent;
+    border: none;
+    padding: 8px 16px;
+}
+"""
+
+HINT = "Press Alt+S to capture the screen, or Alt+A to select a region."
+CAPTURE_DELAY_MS = 120
+
+
+class CaptureError(Exception):
+    """The screen grab could not be turned into an image."""
+
+
+def reload_env() -> None:
+    load_dotenv(ENV_PATH, override=True)
+
+
+class AuthError(Exception):
+    """Sign-in failed or the saved session can no longer be used."""
+
+
+class FileStorage:
+    """Persists the Supabase session next to main.py so the next launch stays signed in."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._lock = threading.Lock()
+        self._data: dict[str, str] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._data = {str(key): str(value) for key, value in loaded.items()}
+            except (OSError, json.JSONDecodeError):
+                self._data = {}
+
+    def get_item(self, key: str) -> str | None:
+        with self._lock:
+            return self._data.get(key)
+
+    def set_item(self, key: str, value: str) -> None:
+        with self._lock:
+            self._data[key] = value
+            self._write()
+
+    def remove_item(self, key: str) -> None:
+        with self._lock:
+            self._data.pop(key, None)
+            self._write()
+
+    def _write(self) -> None:
+        self._path.write_text(json.dumps(self._data), encoding="utf-8")
+
+
+_supabase: Client | None = None
+
+
+def supabase_enabled() -> bool:
+    reload_env()
+    return bool(os.getenv("SUPABASE_URL", "").strip() and os.getenv("SUPABASE_ANON_KEY", "").strip())
+
+
+def supabase_client() -> Client:
+    global _supabase
+    if _supabase is None:
+        options = SyncClientOptions(
+            storage=FileStorage(SESSION_PATH),
+            flow_type="implicit",
+            auto_refresh_token=True,
+            persist_session=True,
+        )
+        _supabase = create_client(
+            os.environ["SUPABASE_URL"].strip(),
+            os.environ["SUPABASE_ANON_KEY"].strip(),
+            options,
+        )
+    return _supabase
+
+
+def normalize_email(raw: str) -> str:
+    email = raw.strip().lower()
+    if EMAIL_RE.fullmatch(email) is None:
+        raise AuthError("Enter a real email address.")
+    return email
+
+
+def username_from_session(session) -> str:
+    user = getattr(session, "user", None)
+    return (getattr(user, "email", "") or "").strip()
+
+
+def restore_username() -> str | None:
+    if not supabase_enabled():
+        return None
+    try:
+        session = supabase_client().auth.get_session()
+    except Exception:
+        return None
+    if session is None:
+        return None
+    expires = getattr(session, "expires_at", None) or 0
+    if expires < time.time() + 30:
+        try:
+            supabase_client().auth.refresh_session()
+            session = supabase_client().auth.get_session()
+        except Exception:
+            return None
+    if session is None:
+        return None
+    return username_from_session(session)
+
+
+def fresh_access_token() -> str:
+    client = supabase_client()
+    session = client.auth.get_session()
+    if session is None:
+        raise AuthError("Sign in required.")
+    expires = getattr(session, "expires_at", None) or 0
+    if expires < time.time() + 30:
+        client.auth.refresh_session()
+        session = client.auth.get_session()
+    token = getattr(session, "access_token", "") if session is not None else ""
+    if not token:
+        raise AuthError("Sign in expired. Use Sign Out in the tray, then sign in again.")
+    return token
+
+
+def friendly_auth_error(exc: Exception) -> str:
+    text = str(exc).strip() or exc.__class__.__name__
+    lowered = text.lower()
+    if "invalid login" in lowered or "invalid credentials" in lowered:
+        return "Wrong email or password."
+    if "already registered" in lowered or "already been registered" in lowered:
+        return "That email is already registered. Sign in instead."
+    if "not confirmed" in lowered or "email_not_confirmed" in lowered:
+        return "Check your email and click the confirmation link, then sign in."
+    if len(text) > 280:
+        text = text[:277] + "..."
+    return text
+
+
+def encode_image(image: Image.Image) -> str:
+    """Resize to a max width of 1280 and return a JPEG base64 string. Nothing is saved."""
+    rgb = image.convert("RGB")
+    if rgb.width < 1 or rgb.height < 1:
+        raise CaptureError("Captured image was empty.")
+    if rgb.width > 1280:
+        height = max(1, round(rgb.height * 1280 / rgb.width))
+        rgb = rgb.resize((1280, height), Image.Resampling.LANCZOS)
+    buffer = io.BytesIO()
+    rgb.save(buffer, format="JPEG", quality=80)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _pil_from_grab(shot) -> Image.Image:
+    # mss on Windows delivers BGRA. BGRX drops the unused alpha channel.
+    return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+
+def _clamp_bbox(sct, bbox: dict) -> dict:
+    virtual = sct.monitors[0]
+    left = max(virtual["left"], int(bbox["left"]))
+    top = max(virtual["top"], int(bbox["top"]))
+    right = min(virtual["left"] + virtual["width"], int(bbox["left"] + bbox["width"]))
+    bottom = min(virtual["top"] + virtual["height"], int(bbox["top"] + bbox["height"]))
+    width = right - left
+    height = bottom - top
+    if width < 2 or height < 2:
+        raise CaptureError("Selected region is outside the screen.")
+    return {"left": left, "top": top, "width": width, "height": height}
+
+
+def capture_primary() -> str:
+    with mss.mss() as sct:
+        if len(sct.monitors) < 2:
+            raise CaptureError("No primary monitor was found.")
+        shot = sct.grab(sct.monitors[1])
+    return encode_image(_pil_from_grab(shot))
+
+
+def _physical_origin(screen) -> tuple[int, int]:
+    """Match a Qt screen to an mss monitor.
+
+    Qt mouse positions are in device-independent pixels. mss grabs physical
+    pixels. Sorting both lists by origin pairs them on typical multi-monitor
+    layouts, including a monitor that sits left of the primary (negative coords).
+    """
+    screens = sorted(
+        QGuiApplication.screens(),
+        key=lambda item: (item.geometry().y(), item.geometry().x()),
+    )
+    with mss.mss() as sct:
+        monitors = sorted(sct.monitors[1:], key=lambda item: (item["top"], item["left"]))
+    if len(screens) == len(monitors):
+        for qt_screen, monitor in zip(screens, monitors):
+            same = (
+                qt_screen.name() == screen.name()
+                and qt_screen.geometry() == screen.geometry()
+            )
+            if same:
+                return int(monitor["left"]), int(monitor["top"])
+    ratio = float(screen.devicePixelRatio())
+    geo = screen.geometry()
+    return int(round(geo.x() * ratio)), int(round(geo.y() * ratio))
+
+
+def logical_to_physical(pos: QPoint) -> tuple[int, int]:
+    screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
+    if screen is None:
+        return pos.x(), pos.y()
+    ratio = float(screen.devicePixelRatio())
+    geo = screen.geometry()
+    origin_x, origin_y = _physical_origin(screen)
+    x = int(round(origin_x + (pos.x() - geo.x()) * ratio))
+    y = int(round(origin_y + (pos.y() - geo.y()) * ratio))
+    return x, y
+
+
+def capture_rect(rect: QRect) -> str:
+    """Capture a Qt global rectangle. Each corner is scaled by its own screen."""
+    x1, y1 = logical_to_physical(rect.topLeft())
+    x2, y2 = logical_to_physical(rect.topLeft() + QPoint(rect.width(), rect.height()))
+    left, right = sorted((x1, x2))
+    top, bottom = sorted((y1, y2))
+    bbox = {"left": left, "top": top, "width": right - left, "height": bottom - top}
+    with mss.mss() as sct:
+        shot = sct.grab(_clamp_bbox(sct, bbox))
+    return encode_image(_pil_from_grab(shot))
+
+
+def image_messages(image_b64: str) -> list[dict]:
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Examine this image."},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/jpeg;base64,{image_b64}",
+                        "detail": "auto",
+                    },
+                },
+            ],
+        },
+    ]
+
+
+def has_image(messages: list[dict]) -> bool:
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                return True
+    return False
+
+
+def content_from_sse(line: str) -> str:
+    data = line.strip()
+    if data.startswith("data:"):
+        data = data[5:].strip()
+    if not data or data == "[DONE]":
+        return ""
+    try:
+        payload = json.loads(data)
+    except json.JSONDecodeError:
+        return ""
+    choices = payload.get("choices") or []
+    if not choices:
+        return ""
+    delta = choices[0].get("delta") or {}
+    piece = delta.get("content") or ""
+    return piece if isinstance(piece, str) else ""
+
+
+def function_error(status: int, detail: str) -> str:
+    message = detail
+    try:
+        parsed = json.loads(detail)
+        if isinstance(parsed, dict) and parsed.get("error"):
+            message = str(parsed["error"])
+    except json.JSONDecodeError:
+        pass
+    message = " ".join(message.split())
+    if len(message) > 280:
+        message = message[:277] + "..."
+    if status == 401:
+        return "Sign in expired. Use Sign Out in the tray, then sign in again."
+    if status == 404:
+        return "The vision function is not deployed on your Supabase project yet."
+    if message:
+        return f"Request failed: {message}"
+    return f"Request failed ({status})."
+
+
+def friendly_error(exc: Exception) -> str:
+    name = exc.__class__.__name__
+    detail = str(exc).strip().splitlines()[0] if str(exc).strip() else name
+    if len(detail) > 280:
+        detail = detail[:277] + "..."
+    lowered = detail.lower()
+    if "Authentication" in name or "api key" in lowered or "api_key" in lowered:
+        return "OpenAI rejected the API key. Check OPENAI_API_KEY in the .env file."
+    if "RateLimit" in name or "rate limit" in lowered:
+        return "OpenAI rate limit reached. Wait a moment and try again."
+    if "Timeout" in name or "timed out" in lowered:
+        return "The request timed out. Try again."
+    return f"Request failed: {detail}"
+
+
+def clean_for_typing(text: str) -> str:
+    """Drop control characters. Tabs become spaces so a document doesn't move focus."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    return "".join(ch for ch in normalized if ch == "\n" or ord(ch) >= 32)
+
+
+def make_tray_icon() -> QIcon:
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#1E1E1E"))
+    painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
+    painter.setBrush(QColor("#8AB4FF"))
+    painter.drawEllipse(18, 18, 28, 28)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class HotkeyBridge(QObject):
+    """pynput hooks run off the GUI thread. Signals hop back onto it."""
+
+    capture_full = pyqtSignal()
+    capture_region = pyqtSignal()
+
+
+class VisionTask(QObject):
+    """One streaming chat call. The network thread is a daemon so Quit can exit."""
+
+    chunk = pyqtSignal(int, str)
+    completed = pyqtSignal(int, str)
+    failed = pyqtSignal(int, str)
+    finished = pyqtSignal(int)
+
+    _next_id = 0
+
+    def __init__(self, messages: list[dict], model: str, access_token: str | None = None):
+        super().__init__()
+        VisionTask._next_id += 1
+        self.request_id = VisionTask._next_id
+        self._messages = messages
+        self._model = model
+        self._access_token = access_token
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, name="vision", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _emit_text(self, parts: list[str]) -> None:
+        if self._stop.is_set():
+            return
+        text = "".join(parts)
+        if not text.strip():
+            self.failed.emit(self.request_id, "No response was returned.")
+            return
+        self.completed.emit(self.request_id, text)
+
+    def _run(self) -> None:
+        try:
+            if self._stop.is_set():
+                return
+            reload_env()
+            if self._access_token:
+                self._run_supabase()
+            else:
+                self._run_openai()
+        except Exception as exc:
+            if not self._stop.is_set():
+                self.failed.emit(self.request_id, friendly_error(exc))
+        finally:
+            self.finished.emit(self.request_id)
+
+    def _run_openai(self) -> None:
+        stream = None
+        try:
+            api_key = os.getenv("OPENAI_API_KEY", "").strip()
+            if not api_key:
+                self.failed.emit(
+                    self.request_id,
+                    "Missing OPENAI_API_KEY. Add it to .env, or set up Supabase sign-in.",
+                )
+                return
+            client = OpenAI(api_key=api_key, timeout=60.0, max_retries=1)
+            stream = client.chat.completions.create(
+                model=self._model,
+                messages=self._messages,
+                stream=True,
+            )
+            parts: list[str] = []
+            for event in stream:
+                if self._stop.is_set():
+                    return
+                choices = getattr(event, "choices", None) or []
+                if not choices:
+                    continue
+                piece = getattr(choices[0].delta, "content", None) or ""
+                if piece:
+                    parts.append(piece)
+                    self.chunk.emit(self.request_id, piece)
+            self._emit_text(parts)
+        finally:
+            if stream is not None:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+    def _run_supabase(self) -> None:
+        url = os.environ["SUPABASE_URL"].strip().rstrip("/") + "/functions/v1/vision"
+        headers = {
+            "Authorization": f"Bearer {self._access_token}",
+            "apikey": os.environ["SUPABASE_ANON_KEY"].strip(),
+            "Content-Type": "application/json",
+        }
+        payload = {"model": self._model, "messages": self._messages}
+        parts: list[str] = []
+        with httpx.Client(timeout=60.0) as http:
+            with http.stream("POST", url, headers=headers, json=payload) as response:
+                if response.status_code != 200:
+                    detail = response.read().decode("utf-8", errors="replace").strip()
+                    self.failed.emit(self.request_id, function_error(response.status_code, detail))
+                    return
+                for line in response.iter_lines():
+                    if self._stop.is_set():
+                        return
+                    piece = content_from_sse(line)
+                    if piece:
+                        parts.append(piece)
+                        self.chunk.emit(self.request_id, piece)
+        self._emit_text(parts)
+
+
+class RegionSelector(QWidget):
+    """Full-desktop dim layer. Drag a rectangle; Esc cancels."""
+
+    selected = pyqtSignal(QRect)
+    cancelled = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Select a region")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._origin: QPoint | None = None
+        self._current: QPoint | None = None
+        shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        shortcut.activated.connect(self._cancel)
+
+    def present(self) -> None:
+        self._origin = None
+        self._current = None
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            self.setGeometry(screen.virtualGeometry())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.update()
+
+    def _cancel(self) -> None:
+        if not self.isVisible():
+            return
+        self._origin = None
+        self._current = None
+        self.hide()
+        self.cancelled.emit()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self._cancel()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._origin = event.position().toPoint()
+        self._current = self._origin
+        self.grabMouse()
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._origin is None:
+            return
+        self._current = event.position().toPoint()
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton or self._origin is None:
+            return
+        if self.mouseGrabber() is self:
+            self.releaseMouse()
+        local = QRect(self._origin, event.position().toPoint()).normalized()
+        top_left = self.mapToGlobal(local.topLeft())
+        global_rect = QRect(top_left, local.size())
+        self._origin = None
+        self._current = None
+        self.hide()
+        if local.width() < 8 or local.height() < 8:
+            self.cancelled.emit()
+            return
+        self.selected.emit(global_rect)
+
+    def hideEvent(self, event) -> None:
+        if self.mouseGrabber() is self:
+            self.releaseMouse()
+        super().hideEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        selected = None
+        if self._origin is not None and self._current is not None:
+            selected = QRect(self._origin, self._current).normalized()
+        dim = QPainterPath()
+        dim.addRect(QRectF(self.rect()))
+        if selected is not None and selected.width() > 1 and selected.height() > 1:
+            dim.addRect(QRectF(selected.adjusted(1, 1, -1, -1)))
+        dim.setFillRule(Qt.FillRule.OddEvenFill)
+        painter.fillPath(dim, QColor(0, 0, 0, 120))
+        if selected is not None and selected.width() > 1 and selected.height() > 1:
+            painter.setPen(QPen(QColor("#8AB4FF"), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(selected)
+        painter.setPen(QColor(255, 255, 255, 230))
+        font = painter.font()
+        font.setPointSize(11)
+        painter.setFont(font)
+        hint = QRect(0, 28, self.width(), 36)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            top_left = self.mapFromGlobal(screen.geometry().topLeft())
+            hint = QRect(top_left.x(), top_left.y() + 28, screen.geometry().width(), 36)
+        painter.drawText(
+            hint,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            "Drag to select a region    Esc to cancel",
+        )
+        painter.end()
+
+
+class DragHandle(QWidget):
+    """Empty space on the header moves the window. Buttons keep their own clicks."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("dragHeader")
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setMinimumHeight(40)
+        self._offset = QPoint()
+        self._dragging = False
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            window = self.window()
+            self._offset = event.globalPosition().toPoint() - window.frameGeometry().topLeft()
+            self._dragging = True
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and event.buttons() & Qt.MouseButton.LeftButton:
+            self.window().move(event.globalPosition().toPoint() - self._offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._dragging = False
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+
+class OverlayWindow(QWidget):
+    follow_up = pyqtSignal(str)
+    type_requested = pyqtSignal(str)
+    dismissed = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("overlayRoot")
+        self.setWindowTitle("Overlay Assistant")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setFixedWidth(400)
+        self.setMinimumHeight(300)
+        self.setMaximumHeight(640)
+        self.resize(400, 480)
+        self.setStyleSheet(OVERLAY_QSS)
+
+        self._answer = ""
+        self._busy = False
+        self._placeholder = True
+        self._placed = False
+
+        self.fast_btn = QPushButton("Fast")
+        self.smart_btn = QPushButton("Smart")
+        for button, tip in (
+            (self.fast_btn, MODEL_FAST),
+            (self.smart_btn, MODEL_SMART),
+        ):
+            button.setObjectName("modelBtn")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(tip)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self._models = QButtonGroup(self)
+        self._models.setExclusive(True)
+        self._models.addButton(self.fast_btn)
+        self._models.addButton(self.smart_btn)
+        self.fast_btn.setChecked(True)
+
+        pill = QFrame()
+        pill.setObjectName("modelPill")
+        pill.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        pill_layout = QHBoxLayout(pill)
+        pill_layout.setContentsMargins(3, 3, 3, 3)
+        pill_layout.setSpacing(2)
+        pill_layout.addWidget(self.fast_btn)
+        pill_layout.addWidget(self.smart_btn)
+
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("iconBtn")
+        self.close_btn.setFixedSize(28, 28)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setToolTip("Hide")
+        self.close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.close_btn.clicked.connect(self.dismiss)
+
+        header = DragHandle()
+        header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(2, 0, 0, 0)
+        header_layout.setSpacing(8)
+        header_layout.addWidget(pill)
+        header_layout.addStretch(1)
+        self.account_label = QLabel("")
+        self.account_label.setStyleSheet("color: #9A9A9A; background: transparent; border: none;")
+        self.account_label.setVisible(False)
+        header_layout.addWidget(self.account_label)
+        header_layout.addWidget(self.close_btn)
+
+        self.view = QTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setAcceptRichText(False)
+        self.view.setFrameStyle(QFrame.Shape.NoFrame)
+        self.view.setMinimumHeight(160)
+        self.view.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.view.viewport().setAutoFillBackground(False)
+        self.view.viewport().setStyleSheet("background: transparent;")
+
+        self.copy_btn = QPushButton("Copy")
+        self.type_btn = QPushButton("Type")
+        for button in (self.copy_btn, self.type_btn):
+            button.setObjectName("actionBtn")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.copy_btn.clicked.connect(self._copy)
+        self.type_btn.clicked.connect(self._request_type)
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(lambda: self.copy_btn.setText("Copy"))
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addWidget(self.copy_btn)
+        actions.addWidget(self.type_btn)
+        actions.addStretch(1)
+
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("Ask a follow-up...")
+        self.input.setToolTip("Follow-ups keep the captured image in the conversation.")
+        self.input.returnPressed.connect(self._submit_follow_up)
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(10)
+        layout.addWidget(header)
+        layout.addWidget(self.view, 1)
+        layout.addLayout(actions)
+        layout.addWidget(self.input)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(panel)
+
+        hide_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        hide_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        hide_shortcut.activated.connect(self.hide)
+
+        self.show_status(HINT)
+
+    def set_account_name(self, name: str) -> None:
+        self.account_label.setText(name)
+        self.account_label.setVisible(bool(name))
+
+    def model_name(self) -> str:
+        if self.smart_btn.isChecked():
+            return MODEL_SMART
+        return MODEL_FAST
+
+    def answer_text(self) -> str:
+        return self._answer
+
+    def present(self) -> None:
+        self._ensure_on_screen()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _place_default(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        x = avail.x() + avail.width() - self.width() - 16
+        y = avail.y() + avail.height() - self.height() - 16
+        self.move(max(avail.x(), x), max(avail.y(), y))
+
+    def _ensure_on_screen(self) -> None:
+        # The widget lives for the session, so a later show keeps the dragged spot.
+        if not self._placed:
+            self._place_default()
+            self._placed = True
+            return
+        frame = self.frameGeometry()
+        visible = any(
+            screen.availableGeometry().intersects(frame)
+            for screen in QGuiApplication.screens()
+        )
+        if not visible:
+            self._place_default()
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self.input.setEnabled(not busy)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.copy_btn.setEnabled(bool(self._answer))
+        self.type_btn.setEnabled(bool(self._answer) and not self._busy)
+
+    def show_status(self, text: str) -> None:
+        self._answer = ""
+        self._placeholder = True
+        self._busy = False
+        self.view.setPlainText(text)
+        self.input.setEnabled(True)
+        self._sync_buttons()
+
+    def show_answer(self, text: str) -> None:
+        self._placeholder = False
+        self._answer = text
+        self._busy = False
+        self.view.setPlainText(text)
+        self.input.setEnabled(True)
+        self._sync_buttons()
+
+    def begin_request(self) -> None:
+        self._placeholder = True
+        self._answer = ""
+        self._busy = True
+        self.view.setPlainText("Thinking...")
+        self.input.setEnabled(False)
+        self._sync_buttons()
+
+    def append_stream(self, delta: str) -> None:
+        if self._placeholder:
+            self.view.clear()
+            self._placeholder = False
+        self._answer += delta
+        cursor = self.view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.view.setTextCursor(cursor)
+        self.view.insertPlainText(delta)
+        self.view.ensureCursorVisible()
+        self._sync_buttons()
+
+    def finish_answer(self, text: str) -> None:
+        self._answer = text
+        self._placeholder = False
+        self._busy = False
+        if self.view.toPlainText() != text:
+            self.view.setPlainText(text)
+        self.input.setEnabled(True)
+        self._sync_buttons()
+
+    def _copy(self) -> None:
+        if not self._answer:
+            return
+        QApplication.clipboard().setText(self._answer)
+        self.copy_btn.setText("Copied!")
+        self._copy_timer.start(1200)
+
+    def _submit_follow_up(self) -> None:
+        text = self.input.text().strip()
+        if not text or self._busy:
+            return
+        self.input.clear()
+        self.follow_up.emit(text)
+
+    def _request_type(self) -> None:
+        if self._answer and not self._busy:
+            self.type_requested.emit(self._answer)
+
+    def dismiss(self) -> None:
+        self.hide()
+        self.dismissed.emit()
+
+    def closeEvent(self, event) -> None:
+        event.ignore()
+        self.dismiss()
+
+
+class TypingPill(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("pillRoot")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            |             Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        # Clicks pass through the pill so the document underneath receives focus.
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet(PILL_QSS)
+
+        frame = QFrame()
+        frame.setObjectName("pill")
+        frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        label = QLabel("Click anywhere to start typing (Esc to cancel)...")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(label)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(frame)
+
+    def present(self) -> None:
+        self.adjustSize()
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = avail.x() + (avail.width() - self.width()) // 2
+            self.move(x, avail.y() + 16)
+        self.show()
+        self.raise_()
+
+
+class ClickTyper(QObject):
+    """Arm on a left click, then type. Esc or cancel aborts the current session only."""
+
+    clicked = pyqtSignal()
+    finished = pyqtSignal(str)
+
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        self._state = "idle"
+        self._session = 0
+        self._result_sent = True
+        self._abort = threading.Event()
+        self._abort.set()
+        self._text = ""
+        self._ignore_until = 0.0
+        self._lock = threading.Lock()
+        self._mouse = None
+        self._keys = None
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._state in {"waiting", "typing"}
+
+    def arm(self, text: str) -> None:
+        self.cancel(silent=True)
+        with self._lock:
+            self._session += 1
+            self._text = clean_for_typing(text)
+            self._abort = threading.Event()
+            self._state = "waiting"
+            self._result_sent = False
+            self._ignore_until = time.monotonic() + 0.08
+        self._keys = keyboard.Listener(on_press=self._on_press)
+        self._mouse = mouse.Listener(on_click=self._on_click)
+        self._keys.start()
+        self._mouse.start()
+
+    def begin_typing(self) -> None:
+        with self._lock:
+            if self._state != "typing":
+                return
+            text = self._text
+            abort = self._abort
+            session = self._session
+        threading.Thread(
+            target=self._type_worker,
+            args=(text, abort, session),
+            name="autotype",
+            daemon=True,
+        ).start()
+
+    def cancel(self, silent: bool = False) -> None:
+        with self._lock:
+            was_waiting = self._state == "waiting"
+            session = self._session
+            self._abort.set()
+        self.stop_listeners()
+        if was_waiting and not silent:
+            self._emit_once(session, "cancelled")
+
+    def stop_listeners(self) -> None:
+        for attr in ("_mouse", "_keys"):
+            listener = getattr(self, attr)
+            setattr(self, attr, None)
+            if listener is None:
+                continue
+            try:
+                listener.stop()
+            except Exception:
+                pass
+
+    def _emit_once(self, session: int, status: str) -> None:
+        with self._lock:
+            if session != self._session or self._result_sent:
+                return
+            self._result_sent = True
+            self._state = "idle"
+        self.finished.emit(status)
+
+    def _on_press(self, key):
+        if key != keyboard.Key.esc:
+            return None
+        with self._lock:
+            session = self._session
+            self._abort.set()
+        # Returning False stops this listener. The GUI thread stops the mouse hook.
+        self._emit_once(session, "cancelled")
+        return False
+
+    def _on_click(self, _x, _y, button, pressed):
+        if not pressed or button != mouse.Button.left:
+            return None
+        with self._lock:
+            if time.monotonic() < self._ignore_until:
+                return None
+            if self._state != "waiting" or self._abort.is_set():
+                return False
+            self._state = "typing"
+            session = self._session
+        self.clicked.emit()
+        if session != self._session:
+            return False
+        return False
+
+    def _type_worker(self, text: str, abort: threading.Event, session: int) -> None:
+        # 0.25s lets the click focus the target before the first character.
+        if abort.wait(0.25):
+            self._emit_once(session, "cancelled")
+            return
+        controller = keyboard.Controller()
+        last = len(text) - 1
+        try:
+            for index, char in enumerate(text):
+                if abort.is_set():
+                    self._emit_once(session, "cancelled")
+                    return
+                controller.type(char)
+                if index == last:
+                    break
+                delay = random.uniform(0.015, 0.04)
+                if char in " .":
+                    delay += random.uniform(0.02, 0.045)
+                if abort.wait(delay):
+                    self._emit_once(session, "cancelled")
+                    return
+        except Exception as exc:
+            self._emit_once(session, f"Typing stopped: {exc}")
+            return
+        self._emit_once(session, "done")
+
+
+class LoginDialog(QDialog):
+    """Email and password. The email is the account name shown in the app."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Overlay Assistant")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setModal(True)
+        self.setFixedWidth(360)
+        self.setStyleSheet(
+            "QDialog { background: #1E1E1E; }"
+            "QLabel { color: #F2F2F2; }"
+            "QLineEdit { background: #2A2A2A; color: #F2F2F2; border: 1px solid #333333;"
+            " border-radius: 8px; padding: 8px; }"
+            "QPushButton { background: #2A2A2A; color: #F2F2F2; border: 1px solid #3A3A3A;"
+            " border-radius: 8px; padding: 8px 12px; }"
+            "QPushButton:hover { background: #353535; }"
+            "QPushButton#primary { background: #3D5A80; border: none; }"
+        )
+        self.email = QLineEdit()
+        self.email.setPlaceholderText("Email")
+        self.password = QLineEdit()
+        self.password.setPlaceholderText("Password")
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.returnPressed.connect(self._sign_in)
+        self.notice = QLabel("")
+        self.notice.setWordWrap(True)
+        self.sign_in_btn = QPushButton("Sign in")
+        self.sign_in_btn.setObjectName("primary")
+        self.sign_in_btn.clicked.connect(self._sign_in)
+        self.create_btn = QPushButton("Create account")
+        self.create_btn.clicked.connect(self._create)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.create_btn)
+        buttons.addWidget(self.sign_in_btn)
+        hint = QLabel(
+            "Use an email you can open. Click the confirmation link, then sign in here."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9A9A9A;")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("Sign in"))
+        layout.addWidget(hint)
+        layout.addWidget(self.email)
+        layout.addWidget(self.password)
+        layout.addWidget(self.notice)
+        layout.addLayout(buttons)
+
+    def _show_notice(self, text: str, *, error: bool) -> None:
+        color = "#FFB4B4" if error else "#C8D4C0"
+        self.notice.setStyleSheet(f"color: {color};")
+        self.notice.setText(text)
+
+    @staticmethod
+    def prompt() -> bool:
+        dialog = LoginDialog()
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def _password(self) -> str | None:
+        password = self.password.text()
+        if len(password) < 6:
+            self._show_notice("Use a password of at least 6 characters.", error=True)
+            return None
+        return password
+
+    def _set_busy(self, busy: bool) -> None:
+        self.sign_in_btn.setEnabled(not busy)
+        self.create_btn.setEnabled(not busy)
+        self.email.setEnabled(not busy)
+        self.password.setEnabled(not busy)
+
+    def _sign_in(self) -> None:
+        try:
+            email = normalize_email(self.email.text())
+        except AuthError as exc:
+            self._show_notice(str(exc), error=True)
+            return
+        password = self._password()
+        if password is None:
+            return
+        self._set_busy(True)
+        QApplication.processEvents()
+        try:
+            supabase_client().auth.sign_in_with_password(
+                {"email": email, "password": password}
+            )
+        except Exception as exc:
+            self._show_notice(friendly_auth_error(exc), error=True)
+            self._set_busy(False)
+            return
+        self.accept()
+
+    def _create(self) -> None:
+        try:
+            email = normalize_email(self.email.text())
+        except AuthError as exc:
+            self._show_notice(str(exc), error=True)
+            return
+        password = self._password()
+        if password is None:
+            return
+        self._set_busy(True)
+        QApplication.processEvents()
+        try:
+            result = supabase_client().auth.sign_up(
+                {"email": email, "password": password}
+            )
+        except Exception as exc:
+            self._show_notice(friendly_auth_error(exc), error=True)
+            self._set_busy(False)
+            return
+        user = getattr(result, "user", None)
+        identities = getattr(user, "identities", None)
+        if result.session is None and user is not None and identities == []:
+            self._show_notice("That email is already registered. Sign in instead.", error=True)
+            self._set_busy(False)
+            return
+        if result.session is None:
+            self._show_notice(
+                "Check your email and click the confirmation link, then sign in.",
+                error=False,
+            )
+            self._set_busy(False)
+            return
+        self.accept()
+
+
+class Assistant(QObject):
+    def __init__(self, app: QApplication):
+        super().__init__(app)
+        self._closing = False
+        self._capture_gen = 0
+        self.tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+        self.messages: list[dict] = []
+        self._saved_messages: list[dict] = []
+        self.task: VisionTask | None = None
+        self._tasks: dict[int, VisionTask] = {}
+        self._background: list[VisionTask] = []
+
+        self.overlay = OverlayWindow()
+        if supabase_enabled():
+            self.overlay.set_account_name(restore_username() or "")
+        self.overlay.follow_up.connect(self._follow_up)
+        self.overlay.type_requested.connect(self._start_typing)
+        self.overlay.dismissed.connect(self._on_overlay_dismissed)
+        self.selector = RegionSelector()
+        self.selector.selected.connect(self._on_region_selected)
+        self.selector.cancelled.connect(self._on_region_cancelled)
+        self.pill = TypingPill()
+        self.typer = ClickTyper(self)
+        # Queued so pynput and network threads never touch widgets directly.
+        queued = Qt.ConnectionType.QueuedConnection
+        self.typer.clicked.connect(self._on_type_click, queued)
+        self.typer.finished.connect(self._on_type_finished, queued)
+
+        self.bridge = HotkeyBridge(self)
+        self.bridge.capture_full.connect(self._hotkey_full, queued)
+        self.bridge.capture_region.connect(self._hotkey_region, queued)
+        self.hotkeys = None
+        self._start_hotkeys()
+
+        self.tray = QSystemTrayIcon(make_tray_icon(), self)
+        self.tray.setToolTip("Overlay Assistant\nAlt+S captures the screen\nAlt+A selects a region")
+        menu = QMenu()
+        menu.setStyleSheet(
+            "QMenu { background: #1E1E1E; color: #F2F2F2; border: 1px solid #333333; padding: 4px; }"
+            "QMenu::item { padding: 6px 18px; }"
+            "QMenu::item:selected { background: #333333; }"
+        )
+        show_action = menu.addAction("Show Overlay")
+        show_action.triggered.connect(self.show_overlay)
+        if supabase_enabled():
+            sign_out_action = menu.addAction("Sign Out")
+            sign_out_action.triggered.connect(self.sign_out_and_quit)
+        quit_action = menu.addAction("Quit")
+        quit_action.triggered.connect(self.quit_application)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        if self.tray_available:
+            self.tray.show()
+            self.tray.showMessage(
+                "Overlay Assistant",
+                "Running in the tray. Alt+S captures the screen. Alt+A selects a region.",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+        else:
+            self.overlay.show_status(
+                "System tray is unavailable. Alt+S captures the screen, Alt+A selects a region. Close quits."
+            )
+            self.overlay.present()
+        app.aboutToQuit.connect(self.shutdown)
+
+    def _start_hotkeys(self) -> None:
+        try:
+            self.hotkeys = keyboard.GlobalHotKeys(
+                {
+                    "<alt>+s": self.bridge.capture_full.emit,
+                    "<alt>+a": self.bridge.capture_region.emit,
+                }
+            )
+            self.hotkeys.daemon = True
+            self.hotkeys.start()
+        except Exception as exc:
+            self.hotkeys = None
+            self.overlay.show_status(f"Global hotkeys could not start: {exc}")
+            self.overlay.present()
+
+    def _tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.show_overlay()
+
+    def show_overlay(self) -> None:
+        if self.typer.is_active():
+            self.typer.cancel()
+            self.pill.hide()
+        self.selector.hide()
+        self.overlay.present()
+
+    def _hotkey_full(self) -> None:
+        if self._closing:
+            return
+        self._stop_typing_ui()
+        self.selector.hide()
+        self._schedule_capture("full")
+
+    def _hotkey_region(self) -> None:
+        if self._closing:
+            return
+        self._stop_typing_ui()
+        self._cancel_task()
+        self.overlay.hide()
+        self.selector.present()
+
+    def _on_region_selected(self, rect: QRect) -> None:
+        self.selector.hide()
+        self._schedule_capture("region", QRect(rect))
+
+    def _on_region_cancelled(self) -> None:
+        self._redisplay_committed()
+
+    def _schedule_capture(self, kind: str, rect: QRect | None = None) -> None:
+        # Hide first and wait so the compositor drops the panel before mss grabs.
+        self._cancel_task()
+        self.overlay.hide()
+        self.selector.hide()
+        QApplication.processEvents()
+        self._capture_gen += 1
+        generation = self._capture_gen
+        QTimer.singleShot(
+            CAPTURE_DELAY_MS,
+            lambda: self._run_capture(generation, kind, rect),
+        )
+
+    def _run_capture(self, generation: int, kind: str, rect: QRect | None) -> None:
+        if generation != self._capture_gen or self._closing:
+            return
+        try:
+            if kind == "region":
+                if rect is None:
+                    raise CaptureError("No region was selected.")
+                image_b64 = capture_rect(rect)
+            else:
+                image_b64 = capture_primary()
+        except Exception as exc:
+            message = exc.args[0] if isinstance(exc, CaptureError) else f"Screen capture failed: {exc}"
+            self.overlay.show_status(str(message))
+            self.overlay.present()
+            return
+        self._saved_messages = self.messages
+        self.messages = image_messages(image_b64)
+        self.overlay.begin_request()
+        self.overlay.present()
+        self._start_task()
+
+    def _follow_up(self, text: str) -> None:
+        if not has_image(self.messages):
+            self.overlay.show_status("Capture the screen first with Alt+S or Alt+A.")
+            self.overlay.present()
+            return
+        self.messages.append({"role": "user", "content": text})
+        self.overlay.begin_request()
+        self._start_task()
+
+    def _start_task(self) -> None:
+        token = None
+        if supabase_enabled():
+            try:
+                token = fresh_access_token()
+            except Exception as exc:
+                if (
+                    self.messages
+                    and self.messages[-1].get("role") == "user"
+                    and isinstance(self.messages[-1].get("content"), str)
+                ):
+                    self.messages.pop()
+                self.overlay.show_status(friendly_auth_error(exc))
+                self.overlay.present()
+                return
+        self._cancel_task()
+        task = VisionTask(copy.deepcopy(self.messages), self.overlay.model_name(), token)
+        queued = Qt.ConnectionType.QueuedConnection
+        task.chunk.connect(self._on_chunk, queued)
+        task.completed.connect(self._on_completed, queued)
+        task.failed.connect(self._on_failed, queued)
+        task.finished.connect(self._release_task, queued)
+        self._tasks[task.request_id] = task
+        self.task = task
+        task.start()
+
+    def _cancel_task(self) -> None:
+        task = self.task
+        self.task = None
+        if task is None:
+            return
+        task.stop()
+        self._background.append(task)
+
+    def _release_task(self, request_id: int) -> None:
+        task = self._tasks.pop(request_id, None)
+        if task is None:
+            return
+        if task in self._background:
+            self._background.remove(task)
+        if task is self.task:
+            self.task = None
+        task.deleteLater()
+
+    def _on_overlay_dismissed(self) -> None:
+        if not self.tray_available and not self._closing:
+            self.quit_application()
+
+    def _on_chunk(self, request_id: int, delta: str) -> None:
+        if self._closing or self.task is None or self.task.request_id != request_id:
+            return
+        self.overlay.append_stream(delta)
+
+    def _on_completed(self, request_id: int, text: str) -> None:
+        if self._closing or self.task is None or self.task.request_id != request_id:
+            return
+        self.task = None
+        self.messages.append({"role": "assistant", "content": text})
+        self.overlay.finish_answer(text)
+
+    def _on_failed(self, request_id: int, message: str) -> None:
+        if self._closing or self.task is None or self.task.request_id != request_id:
+            return
+        self.task = None
+        self._pop_unanswered_user()
+        if not has_image(self.messages) and self._saved_messages:
+            self.messages = self._saved_messages
+        self.overlay.show_status(message)
+        self.overlay.present()
+
+    def _pop_unanswered_user(self) -> None:
+        if self.messages and self.messages[-1].get("role") == "user":
+            self.messages.pop()
+        if not has_image(self.messages):
+            self.messages = []
+
+    def _committed_answer(self) -> str:
+        for message in reversed(self.messages):
+            if message.get("role") == "assistant" and isinstance(message.get("content"), str):
+                return message["content"]
+        return ""
+
+    def _redisplay_committed(self) -> None:
+        text = self._committed_answer()
+        if text:
+            self.overlay.show_answer(text)
+        else:
+            self.overlay.show_status(HINT)
+
+    def _start_typing(self, text: str) -> None:
+        if self.typer.is_active() or not text.strip():
+            return
+        self.overlay.hide()
+        self.pill.present()
+        QApplication.processEvents()
+        self.typer.arm(text)
+
+    def _on_type_click(self) -> None:
+        self.pill.hide()
+        self.typer.begin_typing()
+
+    def _on_type_finished(self, status: str) -> None:
+        self.pill.hide()
+        self.typer.stop_listeners()
+        if status not in {"done", "cancelled"} and not self._closing:
+            self.overlay.show_status(status)
+            self.overlay.present()
+
+    def _stop_typing_ui(self) -> None:
+        if self.typer.is_active():
+            self.typer.cancel()
+        self.pill.hide()
+
+    def sign_out_and_quit(self) -> None:
+        try:
+            supabase_client().auth.sign_out()
+        except Exception:
+            pass
+        self.quit_application()
+
+    def quit_application(self) -> None:
+        self.shutdown()
+        QApplication.quit()
+
+    def shutdown(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._stop_typing_ui()
+        if self.task is not None:
+            self.task.stop()
+        if self.hotkeys is not None:
+            try:
+                self.hotkeys.stop()
+            except Exception:
+                pass
+            self.hotkeys = None
+        self.tray.hide()
+
+
+def main() -> int:
+    if sys.version_info < (3, 11):
+        sys.stderr.write("Python 3.11 or newer is required.\n")
+        return 1
+    if sys.platform != "win32":
+        sys.stderr.write("Overlay Assistant runs on Windows.\n")
+        return 1
+
+    reload_env()
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName("Overlay Assistant")
+    app.setFont(QFont("Segoe UI", 10))
+
+    # Qt holds the interpreter inside exec(), so Ctrl+C needs a periodic wake-up.
+    signal.signal(signal.SIGINT, lambda *_args: app.quit())
+    wakeup = QTimer()
+    wakeup.timeout.connect(lambda: None)
+    wakeup.start(400)
+
+    if supabase_enabled() and restore_username() is None:
+        if not LoginDialog.prompt():
+            return 0
+    Assistant(app)
+    print("Overlay Assistant is running in the system tray. Right-click that icon and choose Quit to stop.", flush=True)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

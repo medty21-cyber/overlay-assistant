@@ -1,0 +1,6 @@
+.env
+.auth-session.json
+.venv/
+__pycache__/
+*.pyc
+.python-version

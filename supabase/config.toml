@@ -1,0 +1,4 @@
+project_id = "overlay-assistant"
+
+[functions.vision]
+verify_jwt = true
