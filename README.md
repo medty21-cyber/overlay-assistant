@@ -56,7 +56,7 @@ A new capture starts a new conversation. Follow-ups keep the image and earlier t
 1. Click **Type**. The main panel hides.
 2. A pill at the top of the screen says: `Click anywhere to start typing (Esc to cancel)...`
 3. Click the place that should receive the text (a document body, not the pill — clicks pass through the pill).
-4. The pill disappears, waits a quarter of a second, then types with a short random pause between characters and a slightly longer pause after spaces and periods.
+4. The pill disappears, waits a quarter of a second, then types with a varied pause between characters, a longer pause between words, and a longer pause after punctuation.
 5. Press Esc while it is waiting or typing to stop immediately.
 
 ## Accounts with Supabase

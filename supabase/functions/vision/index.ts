@@ -54,6 +54,12 @@ Deno.serve(async (req) => {
 
   if (!openai.ok || openai.body === null) {
     const detail = await openai.text();
+    if (openai.status === 401 || detail.includes("invalid_api_key")) {
+      return json(
+        { error: "OpenAI rejected the key saved in the OPENAI_API_KEY secret." },
+        500,
+      );
+    }
     return json({ error: detail.slice(0, 500) || "OpenAI request failed." }, openai.status);
   }
 

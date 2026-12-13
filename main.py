@@ -510,6 +510,12 @@ def function_error(status: int, detail: str) -> str:
     message = " ".join(message.split())
     if len(message) > 280:
         message = message[:277] + "..."
+    lowered = message.lower()
+    if "invalid_api_key" in lowered or "incorrect api key" in lowered:
+        return (
+            "OpenAI rejected the key saved in Supabase. "
+            "Replace the OPENAI_API_KEY secret with the key from your OpenAI account."
+        )
     if status == 401:
         return "Sign in expired. Use Sign Out in the tray, then sign in again."
     if status == 404:
@@ -600,7 +606,11 @@ class VisionTask(QObject):
             if self._stop.is_set():
                 return
             reload_env()
-            if self._access_token:
+            # A key in .env is this computer's own key. Friends' copies leave it
+            # empty and go through the Supabase function instead.
+            if os.getenv("OPENAI_API_KEY", "").strip():
+                self._run_openai()
+            elif self._access_token:
                 self._run_supabase()
             else:
                 self._run_openai()
@@ -1233,9 +1243,17 @@ class ClickTyper(QObject):
                 controller.type(char)
                 if index == last:
                     break
-                delay = random.uniform(0.015, 0.04)
-                if char in " .":
-                    delay += random.uniform(0.02, 0.045)
+                delay = random.uniform(0.045, 0.095)
+                if char == " ":
+                    delay += random.uniform(0.04, 0.11)
+                elif char in ".!?":
+                    delay += random.uniform(0.12, 0.28)
+                elif char in ",;:":
+                    delay += random.uniform(0.06, 0.14)
+                elif char == "\n":
+                    delay += random.uniform(0.1, 0.22)
+                elif random.random() < 0.06:
+                    delay += random.uniform(0.05, 0.14)
                 if abort.wait(delay):
                     self._emit_once(session, "cancelled")
                     return
