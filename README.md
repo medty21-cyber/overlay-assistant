@@ -35,7 +35,7 @@ Use `pythonw main.py` when you want it running with no console window. Quit from
 
 ## Usage
 
-The app sits in the system tray. Open the tray menu for **Show Overlay** and **Quit**. Left-click the icon to show the panel.
+The app sits in the system tray. Open the tray menu for **Show Overlay** and **Quit**. The installed program also has **Update app**, which downloads the latest release, replaces the program, and restarts it. Sign-in and the chosen username stay on the computer. Left-click the icon to show the panel.
 
 | Action | Result |
 | --- | --- |

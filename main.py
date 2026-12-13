@@ -15,6 +15,7 @@ import os
 import random
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -68,9 +69,84 @@ if getattr(sys, "frozen", False):
 else:
     ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
+# Bump this to match the GitHub release tag before publishing a new .exe.
+APP_VERSION = 4
+RELEASE_API = "https://api.github.com/repos/medty21-cyber/overlay-assistant/releases/latest"
+RELEASE_ASSET = "OverlayAssistant.exe"
 SESSION_PATH = ROOT / ".auth-session.json"
 LOCAL_NAMES_PATH = ROOT / ".local-names.json"
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_GITHUB_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "User-Agent": "overlay-assistant",
+}
+
+
+def release_version(tag: str) -> int | None:
+    match = re.fullmatch(r"v(\d+)", tag.strip())
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def latest_release_version() -> int | None:
+    response = httpx.get(RELEASE_API, headers=_GITHUB_HEADERS, timeout=20.0)
+    if response.status_code != 200:
+        return None
+    payload = response.json()
+    if not isinstance(payload, dict):
+        return None
+    return release_version(str(payload.get("tag_name", "")))
+
+
+def download_release(version: int) -> Path:
+    url = (
+        "https://github.com/medty21-cyber/overlay-assistant/releases/download/"
+        f"v{version}/{RELEASE_ASSET}"
+    )
+    dest = ROOT / "OverlayAssistant.update.exe"
+    with httpx.stream("GET", url, headers=_GITHUB_HEADERS, follow_redirects=True, timeout=120.0) as response:
+        response.raise_for_status()
+        with dest.open("wb") as handle:
+            for chunk in response.iter_bytes():
+                handle.write(chunk)
+    if dest.stat().st_size < 1_000_000:
+        dest.unlink(missing_ok=True)
+        raise OSError("The update download was incomplete.")
+    return dest
+
+
+def apply_update(downloaded: Path) -> None:
+    """Replace the running .exe. Windows allows renaming a program that is still open."""
+    exe = Path(sys.executable).resolve()
+    old = exe.with_name("OverlayAssistant.old.exe")
+    if old.exists():
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    os.replace(exe, old)
+    try:
+        os.replace(downloaded, exe)
+    except OSError:
+        os.replace(old, exe)
+        raise
+    subprocess.Popen(
+        [str(exe)],
+        cwd=str(exe.parent),
+        close_fds=True,
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+
+
+def cleanup_old_exe() -> None:
+    if not getattr(sys, "frozen", False):
+        return
+    old = Path(sys.executable).resolve().with_name("OverlayAssistant.old.exe")
+    try:
+        old.unlink()
+    except OSError:
+        pass
 
 MODEL_FAST = "gpt-4o-mini"
 MODEL_SMART = "gpt-4o"
@@ -1443,9 +1519,13 @@ class UsernameDialog(QDialog):
 
 
 class Assistant(QObject):
+    update_message = pyqtSignal(str)
+    update_ready = pyqtSignal(str)
+
     def __init__(self, app: QApplication):
         super().__init__(app)
         self._closing = False
+        self._updating = False
         self._capture_gen = 0
         self.tray_available = QSystemTrayIcon.isSystemTrayAvailable()
         self.messages: list[dict] = []
@@ -1490,6 +1570,12 @@ class Assistant(QObject):
         if supabase_enabled():
             sign_out_action = menu.addAction("Sign Out")
             sign_out_action.triggered.connect(self.sign_out_and_quit)
+        if getattr(sys, "frozen", False):
+            update_action = menu.addAction("Update app")
+            update_action.triggered.connect(self.update_app)
+            self.update_message.connect(self._show_update_message, queued)
+            self.update_ready.connect(self._apply_downloaded_update, queued)
+            threading.Thread(target=self._watch_for_update, name="update-check", daemon=True).start()
         quit_action = menu.addAction("Quit")
         quit_action.triggered.connect(self.quit_application)
         self.tray.setContextMenu(menu)
@@ -1713,6 +1799,57 @@ class Assistant(QObject):
             self.typer.cancel()
         self.pill.hide()
 
+    def _show_update_message(self, text: str) -> None:
+        self._updating = False
+        if self.tray_available:
+            self.tray.showMessage(
+                "Overlay Assistant",
+                text,
+                QSystemTrayIcon.MessageIcon.Information,
+                6000,
+            )
+
+    def _watch_for_update(self) -> None:
+        try:
+            remote = latest_release_version()
+        except Exception:
+            return
+        if remote is not None and remote > APP_VERSION and not self._closing:
+            self.update_message.emit("An update is ready. Choose Update app in this menu.")
+
+    def update_app(self) -> None:
+        if self._updating or self._closing:
+            return
+        self._updating = True
+        if self.tray_available:
+            self.tray.showMessage(
+                "Overlay Assistant",
+                "Checking for an update...",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+        threading.Thread(target=self._download_update, name="update", daemon=True).start()
+
+    def _download_update(self) -> None:
+        try:
+            remote = latest_release_version()
+            if remote is None or remote <= APP_VERSION:
+                self.update_message.emit("You're on the latest version.")
+                return
+            downloaded = download_release(remote)
+        except Exception:
+            self.update_message.emit("The update could not be downloaded. Try again in a moment.")
+            return
+        self.update_ready.emit(str(downloaded))
+
+    def _apply_downloaded_update(self, path: str) -> None:
+        try:
+            apply_update(Path(path))
+        except Exception:
+            self._show_update_message("The update could not be installed. Try again in a moment.")
+            return
+        self.quit_application()
+
     def sign_out_and_quit(self) -> None:
         try:
             supabase_client().auth.sign_out()
@@ -1748,6 +1885,7 @@ def main() -> int:
         sys.stderr.write("Overlay Assistant runs on Windows.\n")
         return 1
 
+    cleanup_old_exe()
     reload_env()
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough

@@ -4,6 +4,8 @@
 .venv/
 build/
 dist/
+OverlayAssistant.update.exe
+OverlayAssistant.old.exe
 __pycache__/
 *.pyc
 .python-version
