@@ -49,7 +49,7 @@ The app sits in the system tray. Open the tray menu for **Show Overlay** and **Q
 
 The panel is a frameless, always-on-top window, 400px wide, parked at the bottom-right above the taskbar. Drag the top bar to move it. That position lasts until you quit.
 
-A new capture starts a new conversation. Follow-ups keep the image and earlier turns, and the panel shows the latest answer. **Type** types that latest answer, not the whole chat.
+A new capture starts a new conversation. You can also ask a question with no screenshot. Follow-ups keep the image, when there is one, and earlier turns. Each question counts toward the daily limit. The panel shows the latest answer. **Type** types that latest answer, not the whole chat. **Auto type**, next to Fast and Smart, opens a paste box. **Type** then types that text and does not send it anywhere.
 
 ### Click to type
 
@@ -70,9 +70,10 @@ Do this once, in order:
 3. Open **Authentication → Sign In / Providers → Email**. Turn Email on, and leave **Confirm email** on.
 4. Open **Authentication → Sign In / Up** and leave **Allow new users to sign up** on.
 5. Open **Edge Functions → Secrets** and add `OPENAI_API_KEY` with your real OpenAI key.
-6. Open **Edge Functions** and deploy a function named exactly `vision`. Paste `supabase/functions/vision/index.ts`. Leave **Enforce JWT** on.
-7. In this folder's `.env`, set `SUPABASE_URL` and `SUPABASE_ANON_KEY`. You can clear `OPENAI_API_KEY` in copies you give to friends.
-8. In the OpenAI billing dashboard, set a monthly spending cap. Every signed-in capture is charged to your OpenAI account. Anyone who can sign up can spend that credit. Turn off new signups in Supabase when you want to stop new accounts.
+6. Open **SQL Editor**, paste `supabase/migrations/20261214000000_daily_usage.sql`, and run it. This caps each account at 20 questions a day, including follow-ups. The day resets at midnight UTC.
+7. Open **Edge Functions** and deploy a function named exactly `vision`. Paste `supabase/functions/vision/index.ts`. Leave **Enforce JWT** on.
+8. In this folder's `.env`, set `SUPABASE_URL` and `SUPABASE_ANON_KEY`. You can clear `OPENAI_API_KEY` in copies you give to friends.
+9. In the OpenAI billing dashboard, set a monthly spending cap. Every signed-in capture is charged to your OpenAI account. Anyone who can sign up can spend that credit. Turn off new signups in Supabase when you want to stop new accounts.
 
 Restart the app. **Create account** asks for an email and a password. Open the confirmation email and click the link, then **Sign in** with that same email and password. The browser page after the link may not load; the click still confirms the account. After sign-in, they pick a username that is saved only on that computer and shown in the app. **Sign Out** is in the tray menu.
 

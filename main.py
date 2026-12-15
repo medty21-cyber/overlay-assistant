@@ -70,7 +70,7 @@ else:
     ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
 # Bump this to match the GitHub release tag before publishing a new .exe.
-APP_VERSION = 4
+APP_VERSION = 5
 RELEASE_API = "https://api.github.com/repos/medty21-cyber/overlay-assistant/releases/latest"
 RELEASE_ASSET = "OverlayAssistant.exe"
 SESSION_PATH = ROOT / ".auth-session.json"
@@ -166,6 +166,16 @@ Critical formatting rules (must follow exactly):
 
 If the image contains multiple distinct parts, address them in order using clear plain-text paragraphs. Be helpful and accurate while staying concise."""
 
+TEXT_PROMPT = """You are a precise, concise study and document assistant. Answer the student's question directly.
+
+Critical formatting rules (must follow exactly):
+- Output ONLY plain text.
+- Never use markdown, asterisks (*), bold, italics, underscores, hashtags (#), bullet points, numbered lists, code blocks, quotes, or any other special formatting.
+- Do not add titles, headings, or labels unless they are essential to the answer.
+- The response must be ready for immediate automatic typing or pasting into Google Docs or similar documents without any cleanup.
+
+Be helpful and accurate while staying concise."""
+
 OVERLAY_QSS = """
 #overlayRoot { background: transparent; }
 #panel {
@@ -236,6 +246,14 @@ QLineEdit {
     selection-background-color: #3D5A80;
 }
 QLineEdit::placeholder { color: #8E8E8E; }
+QTextEdit#pasteBox {
+    background: #2A2A2A;
+    color: #F2F2F2;
+    border: 1px solid #333333;
+    border-radius: 10px;
+    padding: 8px;
+}
+QTextEdit#pasteBox::placeholder { color: #8E8E8E; }
 """
 
 PILL_QSS = """
@@ -527,6 +545,13 @@ def capture_rect(rect: QRect) -> str:
     return encode_image(_pil_from_grab(shot))
 
 
+def text_messages(question: str) -> list[dict]:
+    return [
+        {"role": "system", "content": TEXT_PROMPT},
+        {"role": "user", "content": question},
+    ]
+
+
 def image_messages(image_b64: str) -> list[dict]:
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -592,6 +617,8 @@ def function_error(status: int, detail: str) -> str:
             "OpenAI rejected the key saved in Supabase. "
             "Replace the OPENAI_API_KEY secret with the key from your OpenAI account."
         )
+    if status == 429:
+        return message or "Daily limit reached. Each account can ask 20 questions a day. Try again tomorrow."
     if status == 401:
         return "Sign in expired. Use Sign Out in the tray, then sign in again."
     if status == 404:
@@ -682,11 +709,7 @@ class VisionTask(QObject):
             if self._stop.is_set():
                 return
             reload_env()
-            # A key in .env is this computer's own key. Friends' copies leave it
-            # empty and go through the Supabase function instead.
-            if os.getenv("OPENAI_API_KEY", "").strip():
-                self._run_openai()
-            elif self._access_token:
+            if self._access_token:
                 self._run_supabase()
             else:
                 self._run_openai()
@@ -927,7 +950,7 @@ class OverlayWindow(QWidget):
         self.setFixedWidth(400)
         self.setMinimumHeight(300)
         self.setMaximumHeight(640)
-        self.resize(400, 480)
+        self.resize(400, 560)
         self.setStyleSheet(OVERLAY_QSS)
 
         self._answer = ""
@@ -937,9 +960,12 @@ class OverlayWindow(QWidget):
 
         self.fast_btn = QPushButton("Fast")
         self.smart_btn = QPushButton("Smart")
+        self.auto_btn = QPushButton("Auto type")
+        self._model = MODEL_FAST
         for button, tip in (
             (self.fast_btn, MODEL_FAST),
             (self.smart_btn, MODEL_SMART),
+            (self.auto_btn, "Type text you paste. Nothing is sent."),
         ):
             button.setObjectName("modelBtn")
             button.setCheckable(True)
@@ -951,7 +977,9 @@ class OverlayWindow(QWidget):
         self._models.setExclusive(True)
         self._models.addButton(self.fast_btn)
         self._models.addButton(self.smart_btn)
+        self._models.addButton(self.auto_btn)
         self.fast_btn.setChecked(True)
+        self._models.buttonClicked.connect(self._apply_mode)
 
         pill = QFrame()
         pill.setObjectName("modelPill")
@@ -962,6 +990,7 @@ class OverlayWindow(QWidget):
         pill_layout.setSpacing(2)
         pill_layout.addWidget(self.fast_btn)
         pill_layout.addWidget(self.smart_btn)
+        pill_layout.addWidget(self.auto_btn)
 
         self.close_btn = QPushButton("×")
         self.close_btn.setObjectName("iconBtn")
@@ -1012,9 +1041,19 @@ class OverlayWindow(QWidget):
         actions.addWidget(self.type_btn)
         actions.addStretch(1)
 
+        self.paste = QTextEdit()
+        self.paste.setObjectName("pasteBox")
+        self.paste.setAcceptRichText(False)
+        self.paste.setFrameStyle(QFrame.Shape.NoFrame)
+        self.paste.setMinimumHeight(160)
+        self.paste.setPlaceholderText("Paste text here")
+        self.paste.setToolTip("This text is typed as-is. It is not sent anywhere.")
+        self.paste.textChanged.connect(self._sync_buttons)
+        self.paste.hide()
+
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Ask a follow-up...")
-        self.input.setToolTip("Follow-ups keep the captured image in the conversation.")
+        self.input.setPlaceholderText("Ask a question...")
+        self.input.setToolTip("Ask a question. A screenshot is optional. This counts toward the daily limit.")
         self.input.returnPressed.connect(self._submit_follow_up)
 
         panel = QFrame()
@@ -1025,6 +1064,7 @@ class OverlayWindow(QWidget):
         layout.setSpacing(10)
         layout.addWidget(header)
         layout.addWidget(self.view, 1)
+        layout.addWidget(self.paste, 1)
         layout.addLayout(actions)
         layout.addWidget(self.input)
 
@@ -1043,9 +1083,24 @@ class OverlayWindow(QWidget):
         self.account_label.setVisible(bool(name))
 
     def model_name(self) -> str:
-        if self.smart_btn.isChecked():
-            return MODEL_SMART
-        return MODEL_FAST
+        return self._model
+
+    def _apply_mode(self, _button=None) -> None:
+        if self.fast_btn.isChecked():
+            self._model = MODEL_FAST
+        elif self.smart_btn.isChecked():
+            self._model = MODEL_SMART
+        auto = self.auto_btn.isChecked()
+        self.view.setVisible(not auto)
+        self.copy_btn.setVisible(not auto)
+        self.input.setVisible(not auto)
+        self.paste.setVisible(auto)
+        self.type_btn.setToolTip(
+            "Type the pasted text. It is not sent anywhere."
+            if auto
+            else "Type the latest answer"
+        )
+        self._sync_buttons()
 
     def answer_text(self) -> str:
         return self._answer
@@ -1082,11 +1137,26 @@ class OverlayWindow(QWidget):
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
         self.input.setEnabled(not busy)
+        self.paste.setEnabled(not busy)
         self._sync_buttons()
+
+    def _pasted_text(self) -> str:
+        return self.paste.toPlainText().strip()
+
+    def _sync_prompt(self) -> None:
+        if self._answer:
+            self.input.setPlaceholderText("Ask a follow-up...")
+            self.input.setToolTip("Follow-ups keep the captured image in the conversation.")
+        else:
+            self.input.setPlaceholderText("Ask a question...")
+            self.input.setToolTip("Ask a question. A screenshot is optional. This counts toward the daily limit.")
 
     def _sync_buttons(self) -> None:
         self.copy_btn.setEnabled(bool(self._answer))
-        self.type_btn.setEnabled(bool(self._answer) and not self._busy)
+        if self.auto_btn.isChecked():
+            self.type_btn.setEnabled(bool(self._pasted_text()) and not self._busy)
+        else:
+            self.type_btn.setEnabled(bool(self._answer) and not self._busy)
 
     def show_status(self, text: str) -> None:
         self._answer = ""
@@ -1094,6 +1164,8 @@ class OverlayWindow(QWidget):
         self._busy = False
         self.view.setPlainText(text)
         self.input.setEnabled(True)
+        self.paste.setEnabled(True)
+        self._sync_prompt()
         self._sync_buttons()
 
     def show_answer(self, text: str) -> None:
@@ -1102,14 +1174,23 @@ class OverlayWindow(QWidget):
         self._busy = False
         self.view.setPlainText(text)
         self.input.setEnabled(True)
+        self.paste.setEnabled(True)
+        self._sync_prompt()
         self._sync_buttons()
 
     def begin_request(self) -> None:
+        if self.auto_btn.isChecked():
+            if self._model == MODEL_SMART:
+                self.smart_btn.setChecked(True)
+            else:
+                self.fast_btn.setChecked(True)
         self._placeholder = True
         self._answer = ""
         self._busy = True
         self.view.setPlainText("Thinking...")
         self.input.setEnabled(False)
+        self.paste.setEnabled(False)
+        self._sync_prompt()
         self._sync_buttons()
 
     def append_stream(self, delta: str) -> None:
@@ -1131,6 +1212,8 @@ class OverlayWindow(QWidget):
         if self.view.toPlainText() != text:
             self.view.setPlainText(text)
         self.input.setEnabled(True)
+        self.paste.setEnabled(True)
+        self._sync_prompt()
         self._sync_buttons()
 
     def _copy(self) -> None:
@@ -1148,7 +1231,14 @@ class OverlayWindow(QWidget):
         self.follow_up.emit(text)
 
     def _request_type(self) -> None:
-        if self._answer and not self._busy:
+        if self._busy:
+            return
+        if self.auto_btn.isChecked():
+            text = self._pasted_text()
+            if text:
+                self.type_requested.emit(text)
+            return
+        if self._answer:
             self.type_requested.emit(self._answer)
 
     def dismiss(self) -> None:
@@ -1678,11 +1768,10 @@ class Assistant(QObject):
         self._start_task()
 
     def _follow_up(self, text: str) -> None:
-        if not has_image(self.messages):
-            self.overlay.show_status("Capture the screen first with Alt+S or Alt+A.")
-            self.overlay.present()
-            return
-        self.messages.append({"role": "user", "content": text})
+        if not self.messages:
+            self.messages = text_messages(text)
+        else:
+            self.messages.append({"role": "user", "content": text})
         self.overlay.begin_request()
         self._start_task()
 
@@ -1751,7 +1840,7 @@ class Assistant(QObject):
             return
         self.task = None
         self._pop_unanswered_user()
-        if not has_image(self.messages) and self._saved_messages:
+        if not self.messages and self._saved_messages:
             self.messages = self._saved_messages
         self.overlay.show_status(message)
         self.overlay.present()
@@ -1759,7 +1848,7 @@ class Assistant(QObject):
     def _pop_unanswered_user(self) -> None:
         if self.messages and self.messages[-1].get("role") == "user":
             self.messages.pop()
-        if not has_image(self.messages):
+        if len(self.messages) <= 1:
             self.messages = []
 
     def _committed_answer(self) -> str:

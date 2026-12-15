@@ -3,72 +3,449 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Overlay Assistant</title>
+  <meta name="description" content="Overlay Assistant answers the homework already on your screen. Close the other tab.">
+  <title>Overlay Assistant — A New Way To Do Homework</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <script>
+    (function () {
+      var saved = localStorage.getItem("oa-theme");
+      var theme = saved || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
   <style>
+    :root {
+      --bg: #07080d;
+      --text: #f4f7fb;
+      --muted: #b4bccb;
+      --faint: #8b93a7;
+      --line: rgba(255, 255, 255, 0.12);
+      --accent: #9ec2ff;
+      --accent-ink: #07101c;
+      --card: #121722;
+      --doc: #1a2130;
+      color-scheme: dark;
+    }
+    html[data-theme="light"] {
+      --bg: #f3f5f8;
+      --text: #10131a;
+      --muted: #3d4658;
+      --faint: #5c6578;
+      --line: rgba(16, 19, 28, 0.14);
+      --accent: #2457d6;
+      --accent-ink: #ffffff;
+      --card: #ffffff;
+      --doc: #ffffff;
+      color-scheme: light;
+    }
     * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      min-height: 100%;
-      background: #141414;
-      color: #f2f2f2;
-      font-family: "Segoe UI", sans-serif;
-    }
+    html { scroll-behavior: smooth; }
     body {
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-    }
-    .banner {
-      background: #1e1e1e;
-      border-bottom: 1px solid #333;
-      padding: 22px 24px;
-    }
-    .banner h1 {
       margin: 0;
-      font-size: 1.25rem;
-      font-weight: 650;
-      letter-spacing: 0.01em;
+      font-family: Inter, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.35;
     }
-    main {
-      flex: 1;
+    a { color: inherit; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .wrap { width: min(1120px, calc(100% - 36px)); margin: 0 auto; }
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 30;
       display: flex;
       align-items: center;
-      justify-content: center;
-      padding: 48px 20px;
+      justify-content: space-between;
+      gap: 12px;
+      height: 64px;
+      padding: 0 18px;
+      background: color-mix(in srgb, var(--bg) 84%, transparent);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
     }
-    .panel {
-      width: min(440px, 100%);
-      text-align: center;
-    }
-    .tagline {
-      margin: 0 0 28px;
-      font-size: clamp(1.8rem, 4vw, 2.4rem);
-      font-weight: 650;
-      line-height: 1.25;
-    }
-    a.download {
-      display: inline-block;
-      background: #8ab4ff;
-      color: #141414;
+    .logo {
+      display: flex;
+      align-items: center;
+      gap: 10px;
       text-decoration: none;
-      font-weight: 650;
-      border-radius: 12px;
-      padding: 14px 22px;
+      font-weight: 800;
+      letter-spacing: -0.04em;
     }
-    a.download:hover { background: #a5c4ff; }
+    .mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: var(--accent);
+    }
+    .nav-actions { display: flex; gap: 8px; align-items: center; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0 16px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: transparent;
+    }
+    .icon-btn { width: 44px; padding: 0; }
+    .hero {
+      position: relative;
+      min-height: 88vh;
+      padding: 48px 0 80px;
+      overflow: hidden;
+    }
+    .eyebrow {
+      margin: 0 0 12px;
+      color: var(--accent);
+      font-size: 0.78rem;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+    }
+    h1 {
+      margin: 0;
+      max-width: 11ch;
+      font-size: clamp(3.4rem, 8vw, 7.2rem);
+      line-height: 0.9;
+      letter-spacing: -0.06em;
+      font-weight: 800;
+    }
+    .slap {
+      margin: 18px 0 0;
+      font-size: clamp(1.6rem, 3vw, 2.4rem);
+      font-weight: 800;
+      letter-spacing: -0.045em;
+    }
+    .stay {
+      margin: 10px 0 0;
+      color: var(--muted);
+      font-size: 1.15rem;
+      font-weight: 600;
+    }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+    .fine { margin: 12px 0 0; color: var(--faint); font-size: 0.92rem; }
+    .stage {
+      position: absolute;
+      right: 4%;
+      top: 14%;
+      width: min(400px, 36vw);
+      transform: rotate(6deg);
+      z-index: 2;
+    }
+    .doc, .overlay-card {
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      background: var(--doc);
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.35);
+    }
+    .doc { padding: 18px 18px 64px; }
+    .dots { display: flex; gap: 6px; margin-bottom: 14px; }
+    .dots i {
+      width: 8px;
+      height: 8px;
+      border-radius: 99px;
+      background: var(--faint);
+      display: block;
+    }
+    .doc p { margin: 0 0 8px; color: var(--muted); font-size: 0.95rem; }
+    .doc strong { color: var(--text); }
+    .keys {
+      display: inline-flex;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    kbd {
+      border: 1px solid var(--line);
+      border-bottom-width: 3px;
+      border-radius: 8px;
+      padding: 4px 8px;
+      font: inherit;
+      font-weight: 800;
+      background: var(--card);
+    }
+    kbd.go { animation: press 2.8s ease-in-out infinite; }
+    .overlay-card {
+      position: absolute;
+      left: 6%;
+      bottom: -28px;
+      width: 92%;
+      padding: 16px;
+      background: color-mix(in srgb, var(--card) 92%, transparent);
+      backdrop-filter: blur(10px);
+      transform: translateY(24px) scale(0.96);
+      opacity: 0;
+      animation: slam 2.8s ease-in-out infinite;
+    }
+    .overlay-top {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      color: var(--faint);
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    .overlay-card p { margin: 0; min-height: 4.6em; font-weight: 650; }
+    .marquee {
+      overflow: hidden;
+      border-block: 1px solid var(--line);
+      padding: 16px 0;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      font-size: clamp(1.15rem, 2.4vw, 1.7rem);
+    }
+    .marquee-track {
+      display: flex;
+      width: max-content;
+      gap: 28px;
+      animation: slide 14s linear infinite;
+    }
+    .block { padding: 72px 0 8px; }
+    .block h2 {
+      margin: 0;
+      font-size: clamp(1.8rem, 3vw, 2.4rem);
+      letter-spacing: -0.04em;
+      line-height: 1.1;
+    }
+    .cards, .steps {
+      display: grid;
+      gap: 14px;
+      margin-top: 22px;
+    }
+    .cards { grid-template-columns: repeat(4, 1fr); }
+    .steps { grid-template-columns: repeat(3, 1fr); padding-bottom: 36px; }
+    .card, .step {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 20px;
+    }
+    .card span, .step span {
+      display: inline-grid;
+      place-items: center;
+      min-width: 36px;
+      height: 36px;
+      padding: 0 8px;
+      border-radius: 12px;
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+      color: var(--accent);
+      font-weight: 800;
+    }
+    .card h3, .step h3 {
+      margin: 22px 0 8px;
+      letter-spacing: -0.03em;
+      font-size: 1.05rem;
+    }
+    .card p, .step p { margin: 0; color: var(--muted); }
+    .cta { padding: 10vh 0 12vh; }
+    .cta h2 {
+      margin: 0 0 18px;
+      font-size: clamp(2.4rem, 6vw, 4.5rem);
+      letter-spacing: -0.055em;
+      line-height: 0.95;
+      max-width: 12ch;
+    }
+    footer {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 18px;
+      border-top: 1px solid var(--line);
+      color: var(--faint);
+      font-size: 0.92rem;
+    }
+    footer a { color: var(--muted); }
+    @keyframes slide {
+      from { transform: translateX(0); }
+      to { transform: translateX(-50%); }
+    }
+    @keyframes slam {
+      0%, 18% { opacity: 0; transform: translateY(28px) scale(0.94) rotate(-2deg); }
+      32%, 78% { opacity: 1; transform: translateY(0) scale(1) rotate(-6deg); }
+      100% { opacity: 0; transform: translateY(10px) scale(0.98) rotate(-4deg); }
+    }
+    @keyframes press {
+      0%, 18% { transform: translateY(0); }
+      24%, 32% { transform: translateY(2px); }
+      40%, 100% { transform: translateY(0); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .marquee-track, .overlay-card, kbd.go { animation: none; }
+      .overlay-card { opacity: 1; transform: rotate(-6deg); }
+    }
+    @media (max-width: 860px) {
+      .hero { min-height: 0; padding-bottom: 24px; }
+      .stage {
+        position: relative;
+        right: auto;
+        top: auto;
+        width: min(100%, 420px);
+        margin: 28px 0 8px auto;
+        padding-bottom: 132px;
+      }
+      .overlay-card { left: 0; bottom: 8px; width: 100%; }
+      .cards, .steps { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <header class="banner">
-    <h1>Overlay Assistant</h1>
-  </header>
-  <main>
-    <div class="panel">
-      <p class="tagline">a new way to do homework</p>
-      <a class="download" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant.exe">
-        Download for Windows 11
-      </a>
+  <header class="nav">
+    <a class="logo" href="#top"><span class="mark" aria-hidden="true"></span>Overlay Assistant</a>
+    <div class="nav-actions">
+      <button class="btn icon-btn" id="theme" type="button" aria-pressed="false" aria-label="Switch color theme">◐</button>
+      <a class="btn btn-primary" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant.exe">Download</a>
     </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <p class="eyebrow">Windows 11</p>
+        <h1>A new way to do homework</h1>
+        <p class="slap">Close the other tab.</p>
+        <p class="stay">You’re on problem 4. Stay on problem 4.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant.exe">Put it on your screen</a>
+          <a class="btn" href="#how">See how it works</a>
+        </div>
+        <p class="fine">Windows 11. One install. Then a shortcut.</p>
+      </div>
+      <div class="stage" aria-hidden="true">
+        <div class="doc">
+          <div class="dots"><i></i><i></i><i></i></div>
+          <p><strong>Problem 4.</strong> A 2 kg book sits on a table. The table pushes back. What is that force called?</p>
+          <p>The chat box can wait.</p>
+          <div class="keys"><kbd class="go">Alt</kbd><kbd class="go">S</kbd></div>
+        </div>
+        <aside class="overlay-card">
+          <div class="overlay-top"><span>Overlay</span><span>on the page</span></div>
+          <p id="typed">Normal force. The table pushes up as hard as the book pushes down.</p>
+        </aside>
+      </div>
+    </section>
+
+    <div class="marquee">
+      <div class="marquee-track">
+        <span>The future of doing homework</span>
+        <span>The future of doing homework</span>
+        <span>The future of doing homework</span>
+        <span>The future of doing homework</span>
+        <span>The future of doing homework</span>
+        <span>The future of doing homework</span>
+        <span>The future of doing homework</span>
+        <span>The future of doing homework</span>
+      </div>
+    </div>
+
+    <section class="block wrap">
+      <h2>Built for the page you already have open</h2>
+      <div class="cards">
+        <article class="card">
+          <span>01</span>
+          <h3>Always within reach</h3>
+          <p>It lives in the system tray and opens over any window, so the assignment never has to move aside.</p>
+        </article>
+        <article class="card">
+          <span>02</span>
+          <h3>Sees the question</h3>
+          <p>Capture the whole screen or drag a region. The answer is based on what is actually in front of you.</p>
+        </article>
+        <article class="card">
+          <span>03</span>
+          <h3>Shortcut first</h3>
+          <p>Alt+S grabs the screen. Alt+A lets you box just the problem. Esc puts the panel away.</p>
+        </article>
+        <article class="card">
+          <span>04</span>
+          <h3>Types it back</h3>
+          <p>Copy the answer, or click Type and place it into the document with a natural typing pace.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="block wrap" id="how">
+      <h2>Three steps, then back to work</h2>
+      <div class="steps">
+        <article class="step">
+          <span>1</span>
+          <h3>Capture</h3>
+          <p>Press Alt+S for the screen, or Alt+A and drag around the question.</p>
+        </article>
+        <article class="step">
+          <span>2</span>
+          <h3>Read</h3>
+          <p>The overlay streams a plain-language answer over the page. Ask a follow-up if you need the next step.</p>
+        </article>
+        <article class="step">
+          <span>3</span>
+          <h3>Use it</h3>
+          <p>Copy the text, or type it into the document without leaving the window.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="cta wrap">
+      <h2>Put it on your screen.</h2>
+      <a class="btn btn-primary" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant.exe">Put it on your screen</a>
+      <p class="fine">Download for Windows 11</p>
+    </section>
   </main>
+
+  <footer>
+    <span>Overlay Assistant · Windows 11</span>
+    <span><a href="https://github.com/medty21-cyber/overlay-assistant">GitHub</a> · © 2026</span>
+  </footer>
+
+  <script>
+    var themeButton = document.getElementById("theme");
+    function syncThemeButton() {
+      var dark = document.documentElement.getAttribute("data-theme") !== "light";
+      themeButton.setAttribute("aria-pressed", dark ? "false" : "true");
+      themeButton.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+    }
+    syncThemeButton();
+    themeButton.addEventListener("click", function () {
+      var next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", next);
+      localStorage.setItem("oa-theme", next);
+      syncThemeButton();
+    });
+
+    var line = "Normal force. The table pushes up as hard as the book pushes down.";
+    var typed = document.getElementById("typed");
+    var reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduce && typed) {
+      function typeLoop() {
+        typed.textContent = "";
+        var i = 0;
+        var timer = setInterval(function () {
+          typed.textContent = line.slice(0, i);
+          i += 1;
+          if (i > line.length) {
+            clearInterval(timer);
+            setTimeout(typeLoop, 900);
+          }
+        }, 38);
+      }
+      setTimeout(typeLoop, 700);
+    }
+  </script>
 </body>
 </html>
