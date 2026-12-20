@@ -1,12 +1,12 @@
 # Overlay Assistant
 
-A Windows system-tray assistant that captures the screen, asks OpenAI Vision for a plain-text answer, and can type that answer into the window you click.
+A Windows and Mac assistant that captures the screen, asks OpenAI Vision for a plain-text answer, and can type that answer into the window you click.
 
 The panel stays out of the capture: it hides before a screenshot is taken, then comes back with the streamed reply.
 
 ## What you need
 
-- Windows 10 or 11
+- Windows 10 or 11, or macOS
 - Python 3.11 or newer
 - An OpenAI API key with access to `gpt-4o-mini` and `gpt-4o`
 
@@ -39,8 +39,8 @@ The app sits in the system tray. Open the tray menu for **Show Overlay** and **Q
 
 | Action | Result |
 | --- | --- |
-| Alt+S | Hide the panel, capture the primary monitor, stream an answer |
-| Alt+A | Drag a region on the dim crosshair overlay. Esc cancels |
+| Alt+S, or Option+S on a Mac | Hide the panel, capture the primary monitor, stream an answer |
+| Alt+A, or Option+A on a Mac | Drag a region on the dim crosshair overlay. Esc cancels |
 | Esc | Hide the panel when it is focused. Also cancels region select and typing |
 | Follow-up box | Ask another question. The original screenshot stays in the conversation |
 | Copy | Copy the current answer as plain text |
@@ -85,7 +85,8 @@ Screenshots are resized in memory (max width 1280, JPEG quality 80), base64-enco
 
 ## Troubleshooting
 
-- **Hotkeys do nothing.** Confirm the tray icon is running (check the overflow arrow). Another tool may already own Alt+S or Alt+A.
+- **Hotkeys do nothing.** Confirm the tray icon is running (check the overflow arrow). Another tool may already own Alt+S or Alt+A. On a Mac, allow Accessibility and Screen Recording in System Settings, then quit and open the app again.
+- **A Mac says the app cannot be opened.** Right-click the app, choose Open, and confirm. The Mac build is not signed with an Apple developer certificate.
 - **The answer is typed into the wrong window.** Click the document after the pill appears. The short pause is there so that click can take focus.
 - **Nothing is typed into an admin app.** Windows blocks simulated keystrokes from a normal process into an elevated one. Run both as a normal user, or both elevated.
 - **API key errors.** For solo use, put `OPENAI_API_KEY` in `.env`. For accounts, put that key in the Supabase `vision` function secret, and put `SUPABASE_URL` plus `SUPABASE_ANON_KEY` in `.env`.

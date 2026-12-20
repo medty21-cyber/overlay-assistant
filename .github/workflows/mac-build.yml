@@ -1,0 +1,59 @@
+name: Mac build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - main.py
+      - requirements.txt
+      - public_config.json
+      - OverlayAssistant-mac.spec
+      - overlay-assistant.ico
+      - .github/workflows/mac-build.yml
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            asset: OverlayAssistant-mac.zip
+          - runner: macos-15-intel
+            asset: OverlayAssistant-mac-intel.zip
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pillow
+
+      - name: Package the Mac app
+        run: |
+          mkdir -p build
+          cp public_config.json build/public_config.json
+          python - <<'PY'
+          from PIL import Image
+          image = Image.open("overlay-assistant.ico")
+          image.save("overlay-assistant.png")
+          PY
+          mkdir overlay-assistant.iconset
+          for size in 16 32 64 128 256 512; do
+            sips -z "$size" "$size" overlay-assistant.png --out "overlay-assistant.iconset/icon_${size}x${size}.png" >/dev/null
+          done
+          iconutil -c icns overlay-assistant.iconset -o overlay-assistant.icns
+          python -m PyInstaller --noconfirm --clean OverlayAssistant-mac.spec
+          ditto -c -k --keepParent "dist/Overlay Assistant.app" "${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Windows tray assistant: capture the screen, ask OpenAI, show or type the answer.
+"""Tray assistant: capture the screen, ask OpenAI, show or type the answer.
 
 Screenshots stay in memory. The overlay hides before a capture so it is not part
 of the image. Global mouse and keyboard hooks report back to Qt through signals.
@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import base64
 import copy
+import ctypes
 import io
 import json
 import os
+import platform
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -63,16 +66,35 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-# A packaged .exe keeps sign-in next to the program. Source runs stay next to main.py.
-if getattr(sys, "frozen", False):
-    ROOT = Path(sys.executable).resolve().parent
-else:
-    ROOT = Path(__file__).resolve().parent
+def _app_root() -> Path:
+    """A packaged app keeps sign-in next to the program. Source runs stay next to main.py."""
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parent
+    exe = Path(sys.executable).resolve()
+    # Overlay Assistant.app/Contents/MacOS/<binary> -> the folder that holds the .app
+    if sys.platform == "darwin" and exe.parent.name == "MacOS" and exe.parents[1].name == "Contents":
+        return exe.parents[2].parent
+    return exe.parent
+
+
+def mac_bundle() -> Path | None:
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        return None
+    exe = Path(sys.executable).resolve()
+    if exe.parent.name == "MacOS" and exe.parents[1].name == "Contents":
+        return exe.parents[2]
+    return None
+
+
+ROOT = _app_root()
 ENV_PATH = ROOT / ".env"
-# Bump this to match the GitHub release tag before publishing a new .exe.
+# Bump this to match the GitHub release tag before publishing a new build.
 APP_VERSION = 5
 RELEASE_API = "https://api.github.com/repos/medty21-cyber/overlay-assistant/releases/latest"
 RELEASE_ASSET = "OverlayAssistant.exe"
+MAC_ASSET = "OverlayAssistant-mac.zip"
+MAC_INTEL_ASSET = "OverlayAssistant-mac-intel.zip"
+SHORTCUT = "Option" if sys.platform == "darwin" else "Alt"
 SESSION_PATH = ROOT / ".auth-session.json"
 LOCAL_NAMES_PATH = ROOT / ".local-names.json"
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -99,12 +121,22 @@ def latest_release_version() -> int | None:
     return release_version(str(payload.get("tag_name", "")))
 
 
+def release_asset_name() -> str:
+    if sys.platform != "darwin":
+        return RELEASE_ASSET
+    machine = platform.machine().lower()
+    if machine in {"x86_64", "amd64", "i386"}:
+        return MAC_INTEL_ASSET
+    return MAC_ASSET
+
+
 def download_release(version: int) -> Path:
+    asset = release_asset_name()
     url = (
         "https://github.com/medty21-cyber/overlay-assistant/releases/download/"
-        f"v{version}/{RELEASE_ASSET}"
+        f"v{version}/{asset}"
     )
-    dest = ROOT / "OverlayAssistant.update.exe"
+    dest = ROOT / ("OverlayAssistant-mac.update.zip" if sys.platform == "darwin" else "OverlayAssistant.update.exe")
     with httpx.stream("GET", url, headers=_GITHUB_HEADERS, follow_redirects=True, timeout=120.0) as response:
         response.raise_for_status()
         with dest.open("wb") as handle:
@@ -116,8 +148,40 @@ def download_release(version: int) -> Path:
     return dest
 
 
+def apply_mac_update(downloaded: Path) -> None:
+    """Unpack the new .app, then replace this one after the current process exits."""
+    bundle = mac_bundle()
+    if bundle is None:
+        raise OSError("The Mac app bundle was not found.")
+    staging = ROOT / "OverlayAssistant.mac.update"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir()
+    subprocess.check_call(["ditto", "-x", "-k", str(downloaded), str(staging)])
+    apps = [path for path in staging.iterdir() if path.suffix == ".app"]
+    if len(apps) != 1:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise OSError("The Mac update did not contain the app.")
+    script = ROOT / "overlay-update.sh"
+    script.write_text(
+        "#!/bin/bash\n"
+        "sleep 1\n"
+        f"rm -rf {bundle.as_posix()!r}\n"
+        f"mv {apps[0].as_posix()!r} {bundle.as_posix()!r}\n"
+        f"rm -rf {staging.as_posix()!r} {downloaded.as_posix()!r}\n"
+        f"open {bundle.as_posix()!r}\n"
+        "rm -f \"$0\"\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    subprocess.Popen(["/bin/bash", str(script)], start_new_session=True)
+
+
 def apply_update(downloaded: Path) -> None:
-    """Replace the running .exe. Windows allows renaming a program that is still open."""
+    """Replace the running program. Windows can rename an .exe that is still open."""
+    if sys.platform == "darwin":
+        apply_mac_update(downloaded)
+        return
     exe = Path(sys.executable).resolve()
     old = exe.with_name("OverlayAssistant.old.exe")
     if old.exists():
@@ -140,7 +204,7 @@ def apply_update(downloaded: Path) -> None:
 
 
 def cleanup_old_exe() -> None:
-    if not getattr(sys, "frozen", False):
+    if not getattr(sys, "frozen", False) or sys.platform == "darwin":
         return
     old = Path(sys.executable).resolve().with_name("OverlayAssistant.old.exe")
     try:
@@ -271,7 +335,7 @@ PILL_QSS = """
 }
 """
 
-HINT = "Press Alt+S to capture the screen, or Alt+A to select a region."
+HINT = f"Press {SHORTCUT}+S to capture the screen, or {SHORTCUT}+A to select a region."
 CAPTURE_DELAY_MS = 120
 
 
@@ -487,7 +551,69 @@ def _clamp_bbox(sct, bbox: dict) -> dict:
     return {"left": left, "top": top, "width": width, "height": height}
 
 
+def mac_screen_allowed() -> bool:
+    if sys.platform != "darwin":
+        return True
+    try:
+        core = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        core.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        return bool(core.CGPreflightScreenCaptureAccess())
+    except Exception:
+        return False
+
+
+def request_mac_permissions() -> None:
+    """Ask macOS for Screen Recording and Accessibility. Both are required."""
+    if sys.platform != "darwin":
+        return
+    try:
+        core = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        core.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        core.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
+        if not core.CGPreflightScreenCaptureAccess():
+            core.CGRequestScreenCaptureAccess()
+    except Exception:
+        pass
+    try:
+        services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        services.AXIsProcessTrusted.restype = ctypes.c_bool
+        if not services.AXIsProcessTrusted():
+            subprocess.Popen(
+                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
+            )
+    except Exception:
+        pass
+
+
+def mac_permission_message() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    missing = []
+    if not mac_screen_allowed():
+        missing.append("Screen Recording")
+    try:
+        services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        services.AXIsProcessTrusted.restype = ctypes.c_bool
+        if not services.AXIsProcessTrusted():
+            missing.append("Accessibility")
+    except Exception:
+        missing.append("Accessibility")
+    if not missing:
+        return None
+    names = " and ".join(missing)
+    return (
+        f"Allow {names} for Overlay Assistant in System Settings, then quit and open the app again."
+    )
+
+
 def capture_primary() -> str:
+    blocked = mac_permission_message()
+    if blocked and not mac_screen_allowed():
+        raise CaptureError(blocked)
     with mss.mss() as sct:
         if len(sct.monitors) < 2:
             raise CaptureError("No primary monitor was found.")
@@ -535,6 +661,9 @@ def logical_to_physical(pos: QPoint) -> tuple[int, int]:
 
 def capture_rect(rect: QRect) -> str:
     """Capture a Qt global rectangle. Each corner is scaled by its own screen."""
+    blocked = mac_permission_message()
+    if blocked and not mac_screen_allowed():
+        raise CaptureError(blocked)
     x1, y1 = logical_to_physical(rect.topLeft())
     x2, y2 = logical_to_physical(rect.topLeft() + QPoint(rect.width(), rect.height()))
     left, right = sorted((x1, x2))
@@ -1645,10 +1774,14 @@ class Assistant(QObject):
         self.bridge.capture_full.connect(self._hotkey_full, queued)
         self.bridge.capture_region.connect(self._hotkey_region, queued)
         self.hotkeys = None
+        request_mac_permissions()
         self._start_hotkeys()
+        permission_note = mac_permission_message()
 
         self.tray = QSystemTrayIcon(make_tray_icon(), self)
-        self.tray.setToolTip("Overlay Assistant\nAlt+S captures the screen\nAlt+A selects a region")
+        self.tray.setToolTip(
+            f"Overlay Assistant\n{SHORTCUT}+S captures the screen\n{SHORTCUT}+A selects a region"
+        )
         menu = QMenu()
         menu.setStyleSheet(
             "QMenu { background: #1E1E1E; color: #F2F2F2; border: 1px solid #333333; padding: 4px; }"
@@ -1674,13 +1807,15 @@ class Assistant(QObject):
             self.tray.show()
             self.tray.showMessage(
                 "Overlay Assistant",
-                "Running in the tray. Alt+S captures the screen. Alt+A selects a region.",
+                permission_note
+                or f"Running in the tray. {SHORTCUT}+S captures the screen. {SHORTCUT}+A selects a region.",
                 QSystemTrayIcon.MessageIcon.Information,
-                4000,
+                6000 if permission_note else 4000,
             )
         else:
             self.overlay.show_status(
-                "System tray is unavailable. Alt+S captures the screen, Alt+A selects a region. Close quits."
+                permission_note
+                or f"System tray is unavailable. {SHORTCUT}+S captures the screen, {SHORTCUT}+A selects a region. Close quits."
             )
             self.overlay.present()
         app.aboutToQuit.connect(self.shutdown)
@@ -1970,8 +2105,8 @@ def main() -> int:
     if sys.version_info < (3, 11):
         sys.stderr.write("Python 3.11 or newer is required.\n")
         return 1
-    if sys.platform != "win32":
-        sys.stderr.write("Overlay Assistant runs on Windows.\n")
+    if sys.platform not in {"win32", "darwin"}:
+        sys.stderr.write("Overlay Assistant runs on Windows and Mac.\n")
         return 1
 
     cleanup_old_exe()
@@ -1982,7 +2117,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Overlay Assistant")
-    app.setFont(QFont("Segoe UI", 10))
+    app.setFont(QFont("Segoe UI" if sys.platform == "win32" else "Helvetica Neue", 10))
 
     # Qt holds the interpreter inside exec(), so Ctrl+C needs a periodic wake-up.
     signal.signal(signal.SIGINT, lambda *_args: app.quit())
