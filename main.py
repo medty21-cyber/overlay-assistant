@@ -99,7 +99,7 @@ def mac_bundle() -> Path | None:
 ROOT = _app_root()
 ENV_PATH = ROOT / ".env"
 # Bump this to match the GitHub release tag before publishing a new build.
-APP_VERSION = 5
+APP_VERSION = 6
 RELEASE_API = "https://api.github.com/repos/medty21-cyber/overlay-assistant/releases/latest"
 RELEASE_ASSET = "OverlayAssistant.exe"
 MAC_ASSET = "OverlayAssistant-mac.zip"
@@ -776,6 +776,43 @@ def image_messages(image_b64: str) -> list[dict]:
     ]
 
 
+def message_text(content) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    bits: list[str] = []
+    saw_image = False
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            bits.append(part["text"].strip())
+        elif part.get("type") == "image_url":
+            saw_image = True
+    text = "\n".join(bit for bit in bits if bit)
+    if saw_image:
+        text = f"{text}\nScreenshot" if text else "Screenshot"
+    return text
+
+
+def chat_transcript(messages: list[dict], current: str | None = None) -> str:
+    """Show this copy's conversation. System instructions and image data stay hidden."""
+    blocks: list[str] = []
+    for message in messages:
+        role = message.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        text = message_text(message.get("content"))
+        if not text:
+            continue
+        label = "You" if role == "user" else "Answer"
+        blocks.append(f"{label}\n{text}")
+    if current:
+        blocks.append(f"Answer\n{current}" if blocks else current)
+    return "\n\n".join(blocks)
+
+
 def has_image(messages: list[dict]) -> bool:
     for message in messages:
         content = message.get("content")
@@ -1160,6 +1197,7 @@ class OverlayWindow(QWidget):
         self.setStyleSheet(OVERLAY_QSS)
 
         self._answer = ""
+        self._chat_before = ""
         self._busy = False
         self._placeholder = True
         self._placed = False
@@ -1365,11 +1403,43 @@ class OverlayWindow(QWidget):
         else:
             self.type_btn.setEnabled(bool(self._answer) and not self._busy)
 
+    def _show_chat_text(self, text: str, stick_to_end: bool) -> None:
+        bar = self.view.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() - 8
+        self.view.setPlainText(text)
+        if stick_to_end or at_end:
+            bar.setValue(bar.maximum())
+
+    def _current_chat(self, current: str) -> str:
+        if self._chat_before:
+            return f"{self._chat_before}\n\nAnswer\n{current}"
+        return current
+
     def show_status(self, text: str) -> None:
         self._answer = ""
+        self._chat_before = ""
         self._placeholder = True
         self._busy = False
         self.view.setPlainText(text)
+        self.input.setEnabled(True)
+        self.paste.setEnabled(True)
+        self._sync_prompt()
+        self._sync_buttons()
+
+    def show_chat(self, messages: list[dict], note: str = "") -> None:
+        answer = ""
+        for message in reversed(messages):
+            if message.get("role") == "assistant" and isinstance(message.get("content"), str):
+                answer = message["content"]
+                break
+        self._placeholder = False
+        self._answer = answer
+        self._chat_before = ""
+        self._busy = False
+        text = chat_transcript(messages) or HINT
+        if note:
+            text = f"{text}\n\n{note}"
+        self._show_chat_text(text, True)
         self.input.setEnabled(True)
         self.paste.setEnabled(True)
         self._sync_prompt()
@@ -1379,22 +1449,23 @@ class OverlayWindow(QWidget):
         self._placeholder = False
         self._answer = text
         self._busy = False
-        self.view.setPlainText(text)
+        self._show_chat_text(self._current_chat(text) if self._chat_before else text, True)
         self.input.setEnabled(True)
         self.paste.setEnabled(True)
         self._sync_prompt()
         self._sync_buttons()
 
-    def begin_request(self) -> None:
+    def begin_request(self, messages: list[dict]) -> None:
         if self.auto_btn.isChecked():
             if self._model == MODEL_SMART:
                 self.smart_btn.setChecked(True)
             else:
                 self.fast_btn.setChecked(True)
+        self._chat_before = chat_transcript(messages)
         self._placeholder = True
         self._answer = ""
         self._busy = True
-        self.view.setPlainText("Thinking...")
+        self._show_chat_text(self._current_chat("Thinking..."), True)
         self.input.setEnabled(False)
         self.paste.setEnabled(False)
         self._sync_prompt()
@@ -1402,22 +1473,17 @@ class OverlayWindow(QWidget):
 
     def append_stream(self, delta: str) -> None:
         if self._placeholder:
-            self.view.clear()
             self._placeholder = False
+            self._answer = ""
         self._answer += delta
-        cursor = self.view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        self.view.setTextCursor(cursor)
-        self.view.insertPlainText(delta)
-        self.view.ensureCursorVisible()
+        self._show_chat_text(self._current_chat(self._answer), False)
         self._sync_buttons()
 
     def finish_answer(self, text: str) -> None:
         self._answer = text
         self._placeholder = False
         self._busy = False
-        if self.view.toPlainText() != text:
-            self.view.setPlainText(text)
+        self._show_chat_text(self._current_chat(text), False)
         self.input.setEnabled(True)
         self.paste.setEnabled(True)
         self._sync_prompt()
@@ -2055,7 +2121,7 @@ class Assistant(QObject):
             return
         self._saved_messages = self.messages
         self.messages = image_messages(image_b64)
-        self.overlay.begin_request()
+        self.overlay.begin_request(self.messages)
         self.overlay.present()
         self._start_task()
 
@@ -2064,7 +2130,7 @@ class Assistant(QObject):
             self.messages = text_messages(text)
         else:
             self.messages.append({"role": "user", "content": text})
-        self.overlay.begin_request()
+        self.overlay.begin_request(self.messages)
         self._start_task()
 
     def _start_task(self) -> None:
@@ -2079,7 +2145,11 @@ class Assistant(QObject):
                     and isinstance(self.messages[-1].get("content"), str)
                 ):
                     self.messages.pop()
-                self.overlay.show_status(friendly_auth_error(exc))
+                auth_message = friendly_auth_error(exc)
+                if self._committed_answer():
+                    self.overlay.show_chat(self.messages, auth_message)
+                else:
+                    self.overlay.show_status(auth_message)
                 self.overlay.present()
                 return
         self._cancel_task()
@@ -2134,7 +2204,10 @@ class Assistant(QObject):
         self._pop_unanswered_user()
         if not self.messages and self._saved_messages:
             self.messages = self._saved_messages
-        self.overlay.show_status(message)
+        if self._committed_answer():
+            self.overlay.show_chat(self.messages, message)
+        else:
+            self.overlay.show_status(message)
         self.overlay.present()
 
     def _pop_unanswered_user(self) -> None:
@@ -2150,9 +2223,8 @@ class Assistant(QObject):
         return ""
 
     def _redisplay_committed(self) -> None:
-        text = self._committed_answer()
-        if text:
-            self.overlay.show_answer(text)
+        if self._committed_answer():
+            self.overlay.show_chat(self.messages)
         else:
             self.overlay.show_status(HINT)
 
