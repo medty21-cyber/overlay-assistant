@@ -67,14 +67,24 @@ from PyQt6.QtWidgets import (
 )
 
 def _app_root() -> Path:
-    """A packaged app keeps sign-in next to the program. Source runs stay next to main.py."""
+    """A packaged app keeps sign-in next to the program. Source runs stay next to main.py.
+
+    macOS may launch a downloaded app from a read-only App Translocation folder,
+    so the Mac build keeps sign-in in Application Support instead.
+    """
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        data = Path.home() / "Library" / "Application Support" / "Overlay Assistant"
+        data.mkdir(parents=True, exist_ok=True)
+        return data
     if not getattr(sys, "frozen", False):
         return Path(__file__).resolve().parent
-    exe = Path(sys.executable).resolve()
-    # Overlay Assistant.app/Contents/MacOS/<binary> -> the folder that holds the .app
-    if sys.platform == "darwin" and exe.parent.name == "MacOS" and exe.parents[1].name == "Contents":
-        return exe.parents[2].parent
-    return exe.parent
+    return Path(sys.executable).resolve().parent
+
+
+def mac_is_translocated() -> bool:
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        return False
+    return "AppTranslocation" in str(Path(sys.executable).resolve())
 
 
 def mac_bundle() -> Path | None:
@@ -1777,6 +1787,10 @@ class Assistant(QObject):
         request_mac_permissions()
         self._start_hotkeys()
         permission_note = mac_permission_message()
+        if mac_is_translocated():
+            permission_note = (
+                "Move Overlay Assistant to the Applications folder, then open it from there."
+            )
 
         self.tray = QSystemTrayIcon(make_tray_icon(), self)
         self.tray.setToolTip(
