@@ -261,6 +261,19 @@
       max-width: 12ch;
     }
     .cta .btn { margin: 0 8px 8px 0; }
+    .mac-help {
+      width: min(440px, calc(100vw - 32px));
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      background: var(--bg);
+      color: var(--text);
+      padding: 22px 22px 18px;
+    }
+    .mac-help::backdrop { background: rgba(0, 0, 0, 0.62); }
+    .mac-help h2 { margin: 0 0 12px; font-size: 1.35rem; letter-spacing: -0.03em; }
+    .mac-help ol { margin: 0 0 16px; padding-left: 1.2rem; color: var(--muted); }
+    .mac-help li { margin: 0 0 8px; }
+    .mac-help .btn { width: 100%; }
     footer {
       display: flex;
       justify-content: space-between;
@@ -324,7 +337,7 @@
         <p class="stay">You’re on problem 4. Stay on problem 4.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant.exe">Download for Windows</a>
-          <a class="btn" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant-mac.zip">Download for Mac</a>
+          <a class="btn btn-primary mac-download" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant-mac.zip">Download for Mac</a>
           <a class="btn" href="#how">See how it works</a>
         </div>
         <p class="fine">Windows 11, or a Mac with an Apple chip. On a Mac, right-click the app and choose Open the first time.</p>
@@ -406,8 +419,8 @@
     <section class="cta wrap">
       <h2>Put it on your screen.</h2>
       <a class="btn btn-primary" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant.exe">Download for Windows</a>
-      <a class="btn" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant-mac.zip">Download for Mac</a>
-      <p class="fine"><a href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant-mac-intel.zip">Older Intel Mac</a></p>
+      <a class="btn btn-primary mac-download" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant-mac.zip">Download for Mac</a>
+      <p class="fine"><a class="mac-download" href="https://github.com/medty21-cyber/overlay-assistant/releases/latest/download/OverlayAssistant-mac-intel.zip">Older Intel Mac</a></p>
     </section>
   </main>
 
@@ -415,6 +428,19 @@
     <span>Overlay Assistant · Windows 11 and Mac</span>
     <span><a href="https://github.com/medty21-cyber/overlay-assistant">GitHub</a> · © 2026</span>
   </footer>
+
+  <dialog class="mac-help" id="macHelp" aria-labelledby="macHelpTitle">
+    <h2 id="macHelpTitle">How to open it on a Mac</h2>
+    <ol>
+      <li>The download should start. Open the zip.</li>
+      <li>Move Overlay Assistant into the Applications folder.</li>
+      <li>Open it from Applications.</li>
+      <li>If the Mac says the app cannot be opened, right-click it, choose Open, and confirm.</li>
+      <li>Allow Screen Recording and Accessibility when the Mac asks. Typing needs Accessibility. After allowing it, quit Overlay Assistant and open it again.</li>
+      <li>Sign in. On a Mac the shortcuts are Option+S and Option+A.</li>
+    </ol>
+    <button class="btn btn-primary" id="macHelpClose" type="button">Got it</button>
+  </dialog>
 
   <script>
     var themeButton = document.getElementById("theme");
@@ -424,6 +450,16 @@
       themeButton.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
     }
     syncThemeButton();
+    var macHelp = document.getElementById("macHelp");
+    var macHelpClose = document.getElementById("macHelpClose");
+    document.querySelectorAll("a.mac-download").forEach(function (link) {
+      link.addEventListener("click", function () {
+        if (macHelp && typeof macHelp.showModal === "function") macHelp.showModal();
+      });
+    });
+    if (macHelpClose) {
+      macHelpClose.addEventListener("click", function () { macHelp.close(); });
+    }
     themeButton.addEventListener("click", function () {
       var next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
       document.documentElement.setAttribute("data-theme", next);

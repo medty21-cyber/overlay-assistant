@@ -597,6 +597,47 @@ def request_mac_permissions() -> None:
         pass
 
 
+def mac_accessibility_allowed() -> bool:
+    if sys.platform != "darwin":
+        return True
+    try:
+        services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        services.AXIsProcessTrusted.restype = ctypes.c_bool
+        return bool(services.AXIsProcessTrusted())
+    except Exception:
+        return False
+
+
+def mac_typing_script(text: str) -> str:
+    """Type through System Events. Bundled Mac apps drop pynput key events."""
+    lines = ['tell application "System Events"']
+    last = len(text) - 1
+    for index, char in enumerate(text):
+        if char == "\n":
+            lines.append("key code 36")
+        else:
+            safe = char.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'keystroke "{safe}"')
+        if index == last:
+            break
+        delay = random.uniform(0.045, 0.095)
+        if char == " ":
+            delay += random.uniform(0.04, 0.11)
+        elif char in ".!?":
+            delay += random.uniform(0.12, 0.28)
+        elif char in ",;:":
+            delay += random.uniform(0.06, 0.14)
+        elif char == "\n":
+            delay += random.uniform(0.1, 0.22)
+        elif random.random() < 0.06:
+            delay += random.uniform(0.05, 0.14)
+        lines.append(f"delay {delay:.3f}")
+    lines.append("end tell")
+    return "\n".join(lines)
+
+
 def mac_permission_message() -> str | None:
     if sys.platform != "darwin":
         return None
@@ -1538,6 +1579,9 @@ class ClickTyper(QObject):
         if abort.wait(0.25):
             self._emit_once(session, "cancelled")
             return
+        if sys.platform == "darwin":
+            self._type_mac(text, abort, session)
+            return
         controller = keyboard.Controller()
         last = len(text) - 1
         try:
@@ -1564,6 +1608,43 @@ class ClickTyper(QObject):
                     return
         except Exception as exc:
             self._emit_once(session, f"Typing stopped: {exc}")
+            return
+        self._emit_once(session, "done")
+
+    def _type_mac(self, text: str, abort: threading.Event, session: int) -> None:
+        if not mac_accessibility_allowed():
+            self._emit_once(
+                session,
+                "Allow Accessibility for Overlay Assistant in System Settings, then quit and open the app again.",
+            )
+            return
+        try:
+            proc = subprocess.Popen(
+                ["osascript", "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.stdin is not None
+            proc.stdin.write(mac_typing_script(text))
+            proc.stdin.close()
+            while proc.poll() is None:
+                if abort.wait(0.05):
+                    proc.kill()
+                    self._emit_once(session, "cancelled")
+                    return
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+        except Exception as exc:
+            self._emit_once(session, f"Typing stopped: {exc}")
+            return
+        if proc.returncode != 0:
+            detail = stderr.strip() or "macOS blocked the keystrokes."
+            self._emit_once(
+                session,
+                "Typing needs Accessibility. Allow Overlay Assistant in System Settings, quit the app, and open it again. "
+                + detail,
+            )
             return
         self._emit_once(session, "done")
 
@@ -2016,10 +2097,22 @@ class Assistant(QObject):
     def _start_typing(self, text: str) -> None:
         if self.typer.is_active() or not text.strip():
             return
+        if sys.platform == "darwin" and not mac_accessibility_allowed():
+            request_mac_permissions()
+            self.overlay.show_status(
+                "Allow Accessibility for Overlay Assistant in System Settings, then quit and open the app again."
+            )
+            self.overlay.present()
+            return
         self.overlay.hide()
         self.pill.present()
         QApplication.processEvents()
-        self.typer.arm(text)
+        try:
+            self.typer.arm(text)
+        except Exception as exc:
+            self.pill.hide()
+            self.overlay.show_status(f"Typing could not start: {exc}")
+            self.overlay.present()
 
     def _on_type_click(self) -> None:
         self.pill.hide()
