@@ -1917,12 +1917,46 @@ class Assistant(QObject):
 
     def _start_hotkeys(self) -> None:
         try:
-            self.hotkeys = keyboard.GlobalHotKeys(
-                {
-                    "<alt>+s": self.bridge.capture_full.emit,
-                    "<alt>+a": self.bridge.capture_region.emit,
+            if sys.platform == "darwin":
+                # Option+S types a special character on a Mac, so match the physical keys.
+                self._mac_option = False
+                self._mac_hotkey_down: set[int] = set()
+                option_keys = {
+                    keyboard.Key.alt,
+                    keyboard.Key.alt_l,
+                    keyboard.Key.alt_r,
+                    keyboard.Key.alt_gr,
                 }
-            )
+
+                def on_press(key) -> None:
+                    if key in option_keys:
+                        self._mac_option = True
+                        return
+                    vk = getattr(key, "vk", None)
+                    if not self._mac_option or vk not in {0, 1} or vk in self._mac_hotkey_down:
+                        return
+                    self._mac_hotkey_down.add(vk)
+                    if vk == 1:
+                        self.bridge.capture_full.emit()
+                    else:
+                        self.bridge.capture_region.emit()
+
+                def on_release(key) -> None:
+                    if key in option_keys:
+                        self._mac_option = False
+                        return
+                    vk = getattr(key, "vk", None)
+                    if vk in self._mac_hotkey_down:
+                        self._mac_hotkey_down.discard(vk)
+
+                self.hotkeys = keyboard.Listener(on_press=on_press, on_release=on_release)
+            else:
+                self.hotkeys = keyboard.GlobalHotKeys(
+                    {
+                        "<alt>+s": self.bridge.capture_full.emit,
+                        "<alt>+a": self.bridge.capture_region.emit,
+                    }
+                )
             self.hotkeys.daemon = True
             self.hotkeys.start()
         except Exception as exc:
