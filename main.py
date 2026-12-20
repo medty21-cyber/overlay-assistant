@@ -597,6 +597,31 @@ def request_mac_permissions() -> None:
         pass
 
 
+def mac_keep_on_screen(widget: QWidget) -> None:
+    """Keep a Qt panel visible after the user switches apps or tabs.
+
+    A Mac tool window hides when the app deactivates. This app lives in the
+    menu bar, so that happens as soon as another window is clicked.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        import objc
+
+        view = objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
+        window = view.window()
+        if window is None:
+            return
+        window.setHidesOnDeactivate_(False)
+        behavior = int(window.collectionBehavior())
+        behavior &= ~(1 << 1)  # MoveToActiveSpace conflicts with CanJoinAllSpaces
+        behavior |= (1 << 0) | (1 << 4) | (1 << 8)
+        window.setCollectionBehavior_(behavior)
+        window.setLevel_(25)  # NSStatusWindowLevel, above ordinary windows
+    except Exception:
+        return
+
+
 def mac_accessibility_allowed() -> bool:
     if sys.platform != "darwin":
         return True
@@ -993,6 +1018,7 @@ class RegionSelector(QWidget):
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.OtherFocusReason)
+        mac_keep_on_screen(self)
         self.update()
 
     def _cancel(self) -> None:
@@ -1290,6 +1316,7 @@ class OverlayWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+        mac_keep_on_screen(self)
 
     def _place_default(self) -> None:
         screen = QApplication.primaryScreen()
@@ -1468,6 +1495,7 @@ class TypingPill(QWidget):
             self.move(x, avail.y() + 16)
         self.show()
         self.raise_()
+        mac_keep_on_screen(self)
 
 
 class ClickTyper(QObject):
