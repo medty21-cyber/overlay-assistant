@@ -99,7 +99,7 @@ def mac_bundle() -> Path | None:
 ROOT = _app_root()
 ENV_PATH = ROOT / ".env"
 # Bump this to match the GitHub release tag before publishing a new build.
-APP_VERSION = 7
+APP_VERSION = 8
 RELEASE_API = "https://api.github.com/repos/medty21-cyber/overlay-assistant/releases/latest"
 RELEASE_ASSET = "OverlayAssistant.exe"
 MAC_ASSET = "OverlayAssistant-mac.zip"
@@ -669,11 +669,24 @@ def mac_run_applescript(source: str) -> None:
 
 
 def mac_type_char(char: str) -> None:
+    """Type with Quartz events. System Events needs a second permission and fails off the main thread."""
+    from Quartz import (
+        CGEventCreateKeyboardEvent,
+        CGEventKeyboardSetUnicodeString,
+        CGEventPost,
+        kCGHIDEventTap,
+    )
+
     if char == "\n":
-        mac_run_applescript('tell application "System Events" to key code 36')
+        for pressed in (True, False):
+            event = CGEventCreateKeyboardEvent(None, 36, pressed)
+            CGEventPost(kCGHIDEventTap, event)
         return
-    safe = char.replace("\\", "\\\\").replace('"', '\\"')
-    mac_run_applescript(f'tell application "System Events" to keystroke "{safe}"')
+    units = max(1, len(char.encode("utf-16-le")) // 2)
+    for pressed in (True, False):
+        event = CGEventCreateKeyboardEvent(None, 0, pressed)
+        CGEventKeyboardSetUnicodeString(event, units, char)
+        CGEventPost(kCGHIDEventTap, event)
 
 
 def mac_typing_script(text: str) -> str:
@@ -720,15 +733,27 @@ def mac_permission_message() -> str | None:
     )
 
 
-def capture_primary() -> str:
+def _mac_capture_failed(exc: Exception) -> None:
     blocked = mac_permission_message()
-    if blocked and not mac_screen_allowed():
-        raise CaptureError(blocked)
-    with mss.mss() as sct:
-        if len(sct.monitors) < 2:
-            raise CaptureError("No primary monitor was found.")
-        shot = sct.grab(sct.monitors[1])
-    return encode_image(_pil_from_grab(shot))
+    if sys.platform == "darwin" and blocked and not mac_screen_allowed():
+        raise CaptureError(
+            "Screen Recording is not active for this copy. Turn it off and on for Overlay Assistant, then quit and open the app again."
+        ) from exc
+    raise CaptureError(f"Screen capture failed: {exc}") from exc
+
+
+def capture_primary() -> str:
+    try:
+        with mss.mss() as sct:
+            if len(sct.monitors) < 2:
+                raise CaptureError("No primary monitor was found.")
+            shot = sct.grab(sct.monitors[1])
+        return encode_image(_pil_from_grab(shot))
+    except CaptureError:
+        raise
+    except Exception as exc:
+        _mac_capture_failed(exc)
+        raise
 
 
 def _physical_origin(screen) -> tuple[int, int]:
@@ -758,6 +783,10 @@ def _physical_origin(screen) -> tuple[int, int]:
 
 
 def logical_to_physical(pos: QPoint) -> tuple[int, int]:
+    # mss on a Mac already uses the same point coordinates as Qt. Multiplying by
+    # the Retina scale moves the region off the screen, so the capture never starts.
+    if sys.platform == "darwin":
+        return pos.x(), pos.y()
     screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
     if screen is None:
         return pos.x(), pos.y()
@@ -771,17 +800,20 @@ def logical_to_physical(pos: QPoint) -> tuple[int, int]:
 
 def capture_rect(rect: QRect) -> str:
     """Capture a Qt global rectangle. Each corner is scaled by its own screen."""
-    blocked = mac_permission_message()
-    if blocked and not mac_screen_allowed():
-        raise CaptureError(blocked)
     x1, y1 = logical_to_physical(rect.topLeft())
     x2, y2 = logical_to_physical(rect.topLeft() + QPoint(rect.width(), rect.height()))
     left, right = sorted((x1, x2))
     top, bottom = sorted((y1, y2))
     bbox = {"left": left, "top": top, "width": right - left, "height": bottom - top}
-    with mss.mss() as sct:
-        shot = sct.grab(_clamp_bbox(sct, bbox))
-    return encode_image(_pil_from_grab(shot))
+    try:
+        with mss.mss() as sct:
+            shot = sct.grab(_clamp_bbox(sct, bbox))
+        return encode_image(_pil_from_grab(shot))
+    except CaptureError:
+        raise
+    except Exception as exc:
+        _mac_capture_failed(exc)
+        raise
 
 
 def text_messages(question: str) -> list[dict]:
@@ -2020,6 +2052,12 @@ class ClickTyper(QObject):
         self._emit_once(session, "done")
 
     def _type_mac(self, text: str, abort: threading.Event, session: int) -> None:
+        if not mac_accessibility_allowed():
+            self._emit_once(
+                session,
+                "Turn Accessibility off and on for Overlay Assistant, then quit and open the app again.",
+            )
+            return
         last = len(text) - 1
         try:
             for index, char in enumerate(text):
@@ -2046,7 +2084,7 @@ class ClickTyper(QObject):
         except Exception as exc:
             self._emit_once(
                 session,
-                "Typing stopped. Allow Accessibility for Overlay Assistant, and allow it to control System Events, then quit and open the app again. "
+                "Typing stopped. Turn Accessibility off and on for Overlay Assistant, then quit and open the app again. "
                 + str(exc),
             )
             return
@@ -2380,8 +2418,9 @@ class Assistant(QObject):
         QApplication.processEvents()
         self._capture_gen += 1
         generation = self._capture_gen
+        delay = 220 if sys.platform == "darwin" else CAPTURE_DELAY_MS
         QTimer.singleShot(
-            CAPTURE_DELAY_MS,
+            delay,
             lambda: self._run_capture(generation, kind, rect),
         )
 
