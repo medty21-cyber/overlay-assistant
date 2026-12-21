@@ -33,7 +33,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pillow
+          pip install -r requirements.txt pyinstaller pillow pyobjc-framework-Cocoa pyobjc-framework-Quartz pyobjc-framework-ApplicationServices
 
       - name: Package the Mac app
         run: |
@@ -50,7 +50,7 @@ jobs:
           done
           iconutil -c icns overlay-assistant.iconset -o overlay-assistant.icns
           python -m PyInstaller --noconfirm --clean OverlayAssistant-mac.spec
-          codesign --force --deep --sign - "dist/Overlay Assistant.app"
+          codesign --force --deep --sign - --identifier com.medty21.overlayassistant "dist/Overlay Assistant.app"
           ditto -c -k --keepParent "dist/Overlay Assistant.app" "${{ matrix.asset }}"
 
       - uses: actions/upload-artifact@v4

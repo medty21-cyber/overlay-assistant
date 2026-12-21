@@ -99,7 +99,7 @@ def mac_bundle() -> Path | None:
 ROOT = _app_root()
 ENV_PATH = ROOT / ".env"
 # Bump this to match the GitHub release tag before publishing a new build.
-APP_VERSION = 6
+APP_VERSION = 7
 RELEASE_API = "https://api.github.com/repos/medty21-cyber/overlay-assistant/releases/latest"
 RELEASE_ASSET = "OverlayAssistant.exe"
 MAC_ASSET = "OverlayAssistant-mac.zip"
@@ -561,9 +561,18 @@ def _clamp_bbox(sct, bbox: dict) -> dict:
     return {"left": left, "top": top, "width": width, "height": height}
 
 
+PERMISSION_ASKED_PATH = ROOT / ".mac-permissions-asked"
+
+
 def mac_screen_allowed() -> bool:
     if sys.platform != "darwin":
         return True
+    try:
+        from Quartz import CGPreflightScreenCaptureAccess
+
+        return bool(CGPreflightScreenCaptureAccess())
+    except Exception:
+        pass
     try:
         core = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
         core.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
@@ -573,27 +582,35 @@ def mac_screen_allowed() -> bool:
 
 
 def request_mac_permissions() -> None:
-    """Ask macOS for Screen Recording and Accessibility. Both are required."""
-    if sys.platform != "darwin":
+    """Ask once. Later launches must not reopen the permission prompts."""
+    if sys.platform != "darwin" or PERMISSION_ASKED_PATH.exists():
         return
     try:
-        core = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        core.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
-        core.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
-        if not core.CGPreflightScreenCaptureAccess():
-            core.CGRequestScreenCaptureAccess()
+        from Quartz import CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess
+
+        if not CGPreflightScreenCaptureAccess():
+            CGRequestScreenCaptureAccess()
+    except Exception:
+        try:
+            core = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            core.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+            core.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
+            if not core.CGPreflightScreenCaptureAccess():
+                core.CGRequestScreenCaptureAccess()
+        except Exception:
+            pass
+    try:
+        import HIServices
+
+        if not HIServices.AXIsProcessTrusted():
+            HIServices.AXIsProcessTrustedWithOptions(
+                {HIServices.kAXTrustedCheckOptionPrompt: True}
+            )
     except Exception:
         pass
     try:
-        services = ctypes.CDLL(
-            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
-        )
-        services.AXIsProcessTrusted.restype = ctypes.c_bool
-        if not services.AXIsProcessTrusted():
-            subprocess.Popen(
-                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
-            )
-    except Exception:
+        PERMISSION_ASKED_PATH.write_text("asked", encoding="utf-8")
+    except OSError:
         pass
 
 
@@ -626,6 +643,12 @@ def mac_accessibility_allowed() -> bool:
     if sys.platform != "darwin":
         return True
     try:
+        import HIServices
+
+        return bool(HIServices.AXIsProcessTrusted())
+    except Exception:
+        pass
+    try:
         services = ctypes.CDLL(
             "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
         )
@@ -633,6 +656,24 @@ def mac_accessibility_allowed() -> bool:
         return bool(services.AXIsProcessTrusted())
     except Exception:
         return False
+
+
+def mac_run_applescript(source: str) -> None:
+    """Run the script inside this app so macOS credits Overlay Assistant, not osascript."""
+    from Foundation import NSAppleScript
+
+    script = NSAppleScript.alloc().initWithSource_(source)
+    _result, error = script.executeAndReturnError_(None)
+    if error is not None:
+        raise OSError(str(error))
+
+
+def mac_type_char(char: str) -> None:
+    if char == "\n":
+        mac_run_applescript('tell application "System Events" to key code 36')
+        return
+    safe = char.replace("\\", "\\\\").replace('"', '\\"')
+    mac_run_applescript(f'tell application "System Events" to keystroke "{safe}"')
 
 
 def mac_typing_script(text: str) -> str:
@@ -669,14 +710,7 @@ def mac_permission_message() -> str | None:
     missing = []
     if not mac_screen_allowed():
         missing.append("Screen Recording")
-    try:
-        services = ctypes.CDLL(
-            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
-        )
-        services.AXIsProcessTrusted.restype = ctypes.c_bool
-        if not services.AXIsProcessTrusted():
-            missing.append("Accessibility")
-    except Exception:
+    if not mac_accessibility_allowed():
         missing.append("Accessibility")
     if not missing:
         return None
@@ -910,6 +944,223 @@ class HotkeyBridge(QObject):
 
     capture_full = pyqtSignal()
     capture_region = pyqtSignal()
+
+
+class MacHotkeys:
+    """Option+S and Option+A.
+
+    Carbon hotkeys match the physical keys, so Option's special characters
+    still count, and they work even when Accessibility is off.
+    """
+
+    def __init__(self, bridge: HotkeyBridge) -> None:
+        self.bridge = bridge
+        self._carbon = None
+        self._handler = None
+        self._handler_ref = ctypes.c_void_p()
+        self._hotkey_refs: list[ctypes.c_void_p] = []
+        self._monitors: list = []
+        self._ns_handler = None
+        self._held: set[int] = set()
+
+    def start(self) -> None:
+        if self._start_carbon() or self._start_nsevent():
+            return
+        raise OSError("Mac shortcuts could not start.")
+
+    def stop(self) -> None:
+        self._stop_carbon()
+        self._stop_nsevent()
+
+    def _start_carbon(self) -> bool:
+        try:
+            carbon = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/Carbon.framework/Carbon"
+            )
+        except Exception:
+            return False
+
+        class EventHotKeyID(ctypes.Structure):
+            _fields_ = [("signature", ctypes.c_uint32), ("id", ctypes.c_uint32)]
+
+        class EventTypeSpec(ctypes.Structure):
+            _fields_ = [("eventClass", ctypes.c_uint32), ("eventKind", ctypes.c_uint32)]
+
+        handler_type = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )
+        carbon.GetApplicationEventTarget.argtypes = []
+        carbon.GetApplicationEventTarget.restype = ctypes.c_void_p
+        carbon.InstallEventHandler.argtypes = [
+            ctypes.c_void_p,
+            handler_type,
+            ctypes.c_uint32,
+            ctypes.POINTER(EventTypeSpec),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        carbon.InstallEventHandler.restype = ctypes.c_int32
+        carbon.RegisterEventHotKey.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            EventHotKeyID,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        carbon.RegisterEventHotKey.restype = ctypes.c_int32
+        carbon.GetEventParameter.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        carbon.GetEventParameter.restype = ctypes.c_int32
+        carbon.UnregisterEventHotKey.argtypes = [ctypes.c_void_p]
+        carbon.UnregisterEventHotKey.restype = ctypes.c_int32
+        carbon.RemoveEventHandler.argtypes = [ctypes.c_void_p]
+        carbon.RemoveEventHandler.restype = ctypes.c_int32
+
+        target = carbon.GetApplicationEventTarget()
+        if not target:
+            return False
+
+        def handle(_call, event, _user):
+            hotkey_id = EventHotKeyID()
+            status = carbon.GetEventParameter(
+                event,
+                0x2D2D2D2D,  # kEventParamDirectObject
+                0x686B6964,  # typeEventHotKeyID
+                None,
+                ctypes.sizeof(hotkey_id),
+                None,
+                ctypes.byref(hotkey_id),
+            )
+            if status == 0:
+                if hotkey_id.id == 1:
+                    self.bridge.capture_full.emit()
+                elif hotkey_id.id == 2:
+                    self.bridge.capture_region.emit()
+            return 0
+
+        self._handler = handler_type(handle)
+        spec = EventTypeSpec(0x6B657962, 5)  # 'keyb', hot key pressed
+        handler_ref = ctypes.c_void_p()
+        installed = carbon.InstallEventHandler(
+            target,
+            self._handler,
+            1,
+            ctypes.byref(spec),
+            None,
+            ctypes.byref(handler_ref),
+        )
+        if installed != 0:
+            self._handler = None
+            return False
+        self._carbon = carbon
+        self._handler_ref = handler_ref
+        # S is key code 1, A is key code 0. optionKey is 0x0800.
+        for hotkey_id, key_code in ((1, 1), (2, 0)):
+            ref = ctypes.c_void_p()
+            status = carbon.RegisterEventHotKey(
+                key_code,
+                0x0800,
+                EventHotKeyID(0x4F564153, hotkey_id),  # 'OVAS'
+                target,
+                0,
+                ctypes.byref(ref),
+            )
+            if status != 0:
+                self._stop_carbon()
+                return False
+            self._hotkey_refs.append(ref)
+        return True
+
+    def _stop_carbon(self) -> None:
+        carbon = self._carbon
+        if carbon is None:
+            return
+        for ref in self._hotkey_refs:
+            try:
+                carbon.UnregisterEventHotKey(ref)
+            except Exception:
+                pass
+        self._hotkey_refs = []
+        if self._handler_ref:
+            try:
+                carbon.RemoveEventHandler(self._handler_ref)
+            except Exception:
+                pass
+        self._handler_ref = ctypes.c_void_p()
+        self._handler = None
+        self._carbon = None
+
+    def _start_nsevent(self) -> bool:
+        try:
+            from AppKit import (
+                NSEvent,
+                NSEventMaskKeyDown,
+                NSEventMaskKeyUp,
+                NSEventModifierFlagOption,
+                NSEventTypeKeyDown,
+            )
+        except Exception:
+            return False
+
+        def handle(event):
+            try:
+                code = int(event.keyCode())
+                if int(event.type()) != int(NSEventTypeKeyDown):
+                    self._held.discard(code)
+                    return event
+                flags = int(event.modifierFlags())
+                if not (flags & int(NSEventModifierFlagOption)) or code in self._held:
+                    return event
+                chars = str(event.charactersIgnoringModifiers() or "").lower()
+                if code == 1 or chars == "s":
+                    self._held.add(code)
+                    self.bridge.capture_full.emit()
+                elif code == 0 or chars == "a":
+                    self._held.add(code)
+                    self.bridge.capture_region.emit()
+            except Exception:
+                pass
+            return event
+
+        self._ns_handler = handle
+        mask = int(NSEventMaskKeyDown) | int(NSEventMaskKeyUp)
+        global_monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, handle)
+        self._monitors = [
+            global_monitor,
+            NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask, handle),
+        ]
+        if global_monitor is None:
+            self._stop_nsevent()
+            return False
+        return True
+
+    def _stop_nsevent(self) -> None:
+        if not self._monitors:
+            self._ns_handler = None
+            return
+        try:
+            from AppKit import NSEvent
+        except Exception:
+            self._monitors = []
+            self._ns_handler = None
+            return
+        for monitor in self._monitors:
+            if monitor is None:
+                continue
+            try:
+                NSEvent.removeMonitor_(monitor)
+            except Exception:
+                pass
+        self._monitors = []
+        self._ns_handler = None
 
 
 class VisionTask(QObject):
@@ -1582,6 +1833,8 @@ class ClickTyper(QObject):
         self._lock = threading.Lock()
         self._mouse = None
         self._keys = None
+        self._mac_monitors: list = []
+        self._mac_handlers = None
 
     def is_active(self) -> bool:
         with self._lock:
@@ -1596,10 +1849,70 @@ class ClickTyper(QObject):
             self._state = "waiting"
             self._result_sent = False
             self._ignore_until = time.monotonic() + 0.08
+        if sys.platform == "darwin" and self._start_mac_listeners():
+            return
         self._keys = keyboard.Listener(on_press=self._on_press)
         self._mouse = mouse.Listener(on_click=self._on_click)
         self._keys.start()
         self._mouse.start()
+
+    def _start_mac_listeners(self) -> bool:
+        """Watch the click and Esc with NSEvent. Bundled apps drop pynput hooks."""
+        try:
+            from AppKit import (
+                NSEvent,
+                NSEventMaskKeyDown,
+                NSEventMaskLeftMouseDown,
+            )
+        except Exception:
+            return False
+
+        def on_mouse(event):
+            self._on_click(0, 0, mouse.Button.left, True)
+            return event
+
+        def on_key(event):
+            try:
+                if int(event.keyCode()) == 53:
+                    self._on_press(keyboard.Key.esc)
+            except Exception:
+                pass
+            return event
+
+        self._mac_handlers = (on_mouse, on_key)
+        global_mouse = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+            NSEventMaskLeftMouseDown, on_mouse
+        )
+        self._mac_monitors = [
+            global_mouse,
+            NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskLeftMouseDown, on_mouse
+            ),
+            NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(NSEventMaskKeyDown, on_key),
+            NSEvent.addLocalMonitorForEventsMatchingMask_handler_(NSEventMaskKeyDown, on_key),
+        ]
+        if global_mouse is None:
+            self._stop_mac_listeners()
+            return False
+        return True
+
+    def _stop_mac_listeners(self) -> None:
+        monitors = self._mac_monitors
+        self._mac_monitors = []
+        self._mac_handlers = None
+        if not monitors:
+            return
+        try:
+            from AppKit import NSEvent
+        except Exception:
+            return
+        for monitor in monitors:
+            if monitor is None:
+                continue
+            try:
+                NSEvent.removeMonitor_(monitor)
+            except Exception:
+                pass
 
     def begin_typing(self) -> None:
         with self._lock:
@@ -1625,6 +1938,7 @@ class ClickTyper(QObject):
             self._emit_once(session, "cancelled")
 
     def stop_listeners(self) -> None:
+        self._stop_mac_listeners()
         for attr in ("_mouse", "_keys"):
             listener = getattr(self, attr)
             setattr(self, attr, None)
@@ -1706,38 +2020,34 @@ class ClickTyper(QObject):
         self._emit_once(session, "done")
 
     def _type_mac(self, text: str, abort: threading.Event, session: int) -> None:
-        if not mac_accessibility_allowed():
-            self._emit_once(
-                session,
-                "Allow Accessibility for Overlay Assistant in System Settings, then quit and open the app again.",
-            )
-            return
+        last = len(text) - 1
         try:
-            proc = subprocess.Popen(
-                ["osascript", "-"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            assert proc.stdin is not None
-            proc.stdin.write(mac_typing_script(text))
-            proc.stdin.close()
-            while proc.poll() is None:
-                if abort.wait(0.05):
-                    proc.kill()
+            for index, char in enumerate(text):
+                if abort.is_set():
                     self._emit_once(session, "cancelled")
                     return
-            stderr = proc.stderr.read() if proc.stderr is not None else ""
+                mac_type_char(char)
+                if index == last:
+                    break
+                delay = random.uniform(0.045, 0.095)
+                if char == " ":
+                    delay += random.uniform(0.04, 0.11)
+                elif char in ".!?":
+                    delay += random.uniform(0.12, 0.28)
+                elif char in ",;:":
+                    delay += random.uniform(0.06, 0.14)
+                elif char == "\n":
+                    delay += random.uniform(0.1, 0.22)
+                elif random.random() < 0.06:
+                    delay += random.uniform(0.05, 0.14)
+                if abort.wait(delay):
+                    self._emit_once(session, "cancelled")
+                    return
         except Exception as exc:
-            self._emit_once(session, f"Typing stopped: {exc}")
-            return
-        if proc.returncode != 0:
-            detail = stderr.strip() or "macOS blocked the keystrokes."
             self._emit_once(
                 session,
-                "Typing needs Accessibility. Allow Overlay Assistant in System Settings, quit the app, and open it again. "
-                + detail,
+                "Typing stopped. Allow Accessibility for Overlay Assistant, and allow it to control System Events, then quit and open the app again. "
+                + str(exc),
             )
             return
         self._emit_once(session, "done")
@@ -1959,9 +2269,10 @@ class Assistant(QObject):
         self.bridge.capture_full.connect(self._hotkey_full, queued)
         self.bridge.capture_region.connect(self._hotkey_region, queued)
         self.hotkeys = None
+        already_asked = PERMISSION_ASKED_PATH.exists()
         request_mac_permissions()
         self._start_hotkeys()
-        permission_note = mac_permission_message()
+        permission_note = None if already_asked else mac_permission_message()
         if mac_is_translocated():
             permission_note = (
                 "Move Overlay Assistant to the Applications folder, then open it from there."
@@ -2012,38 +2323,8 @@ class Assistant(QObject):
     def _start_hotkeys(self) -> None:
         try:
             if sys.platform == "darwin":
-                # Option+S types a special character on a Mac, so match the physical keys.
-                self._mac_option = False
-                self._mac_hotkey_down: set[int] = set()
-                option_keys = {
-                    keyboard.Key.alt,
-                    keyboard.Key.alt_l,
-                    keyboard.Key.alt_r,
-                    keyboard.Key.alt_gr,
-                }
-
-                def on_press(key) -> None:
-                    if key in option_keys:
-                        self._mac_option = True
-                        return
-                    vk = getattr(key, "vk", None)
-                    if not self._mac_option or vk not in {0, 1} or vk in self._mac_hotkey_down:
-                        return
-                    self._mac_hotkey_down.add(vk)
-                    if vk == 1:
-                        self.bridge.capture_full.emit()
-                    else:
-                        self.bridge.capture_region.emit()
-
-                def on_release(key) -> None:
-                    if key in option_keys:
-                        self._mac_option = False
-                        return
-                    vk = getattr(key, "vk", None)
-                    if vk in self._mac_hotkey_down:
-                        self._mac_hotkey_down.discard(vk)
-
-                self.hotkeys = keyboard.Listener(on_press=on_press, on_release=on_release)
+                self.hotkeys = MacHotkeys(self.bridge)
+                self.hotkeys.start()
             else:
                 self.hotkeys = keyboard.GlobalHotKeys(
                     {
@@ -2051,8 +2332,8 @@ class Assistant(QObject):
                         "<alt>+a": self.bridge.capture_region.emit,
                     }
                 )
-            self.hotkeys.daemon = True
-            self.hotkeys.start()
+                self.hotkeys.daemon = True
+                self.hotkeys.start()
         except Exception as exc:
             self.hotkeys = None
             self.overlay.show_status(f"Global hotkeys could not start: {exc}")
@@ -2230,13 +2511,6 @@ class Assistant(QObject):
 
     def _start_typing(self, text: str) -> None:
         if self.typer.is_active() or not text.strip():
-            return
-        if sys.platform == "darwin" and not mac_accessibility_allowed():
-            request_mac_permissions()
-            self.overlay.show_status(
-                "Allow Accessibility for Overlay Assistant in System Settings, then quit and open the app again."
-            )
-            self.overlay.present()
             return
         self.overlay.hide()
         self.pill.present()
